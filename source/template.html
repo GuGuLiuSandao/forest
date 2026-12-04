@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+    <meta name="theme-color" content="#0a1219" />
+    <title>Forest</title>
+    <meta name="description" content="Explore a redwood forest at midnight, dawn, noon or sunset. Watch the light move through the canopy and across the ferns." />
+    <meta property="og:title" content="Forest" />
+    <meta property="og:description" content="Explore a redwood forest at midnight, dawn, noon or sunset. Watch the light move through the canopy and across the ferns." />
+    <link rel="icon" href="data:," />
+    <style>
+      :root {
+        color-scheme: dark;
+        font:
+          13px/1.65 system-ui,
+          sans-serif;
+        color: #dce3e2;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: #0b141c;
+        overflow: hidden;
+      }
+      canvas {
+        position: fixed;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        display: block;
+        touch-action: none;
+        cursor: grab;
+      }
+      canvas:active {
+        cursor: grabbing;
+      }
+      aside {
+        position: fixed;
+        bottom: max(18px, env(safe-area-inset-bottom));
+        right: max(18px, env(safe-area-inset-right));
+      }
+      button,
+      section {
+        background: #10202ad6;
+        border: 1px solid #abbfc538;
+        color: inherit;
+        border-radius: 5px;
+      }
+      button {
+        font: inherit;
+        padding: 5px 11px;
+        cursor: pointer;
+      }
+      button:hover,
+      button:focus-visible {
+        border-color: #aed1d3a6;
+      }
+      kbd {
+        font:
+          10px ui-monospace,
+          monospace;
+        padding: 1px 4px;
+        border: 1px solid #dce9ed4d;
+        border-radius: 3px;
+        margin-left: 4px;
+      }
+      section {
+        position: absolute;
+        bottom: calc(100% + 8px);
+        right: 0;
+        width: min(270px, calc(100vw - 32px));
+        padding: 13px 16px;
+        backdrop-filter: blur(12px);
+      }
+      p {
+        margin: 0 0 8px;
+        color: #b8c9cc;
+      }
+      label {
+        display: grid;
+        grid-template-columns: auto 120px;
+        align-items: center;
+        min-height: 30px;
+      }
+      input {
+        accent-color: #b9d3cf;
+        width: 100%;
+      }
+      .times {
+        display: flex;
+        gap: 4px;
+        margin: 4px 0 8px;
+      }
+      .times button {
+        flex: 1;
+        padding: 3px 0;
+        font-size: 12px;
+      }
+      button[aria-pressed='true'] {
+        color: #172623;
+        background: #c1d3c4;
+      }
+      #posture { margin-top: 6px; }
+      #hour {
+        margin: 0 0 8px;
+      }
+      #clock {
+        font-variant-numeric: tabular-nums;
+        text-align: right;
+      }
+      #status {
+        position: absolute;
+        left: 50%;
+        top: 50%;
+        transform: translate(-50%, -50%);
+        text-align: center;
+        padding: 12px;
+        white-space: pre-line;
+      }
+      #perf {
+        position: fixed;
+        top: max(10px, env(safe-area-inset-top));
+        left: max(12px, env(safe-area-inset-left));
+        max-width: calc(100vw - 26px);
+        padding: 5px 9px;
+        border-radius: 4px;
+        color: #e5ebe7;
+        background: #101614b8;
+        font: 11px/1.5 ui-monospace, monospace;
+        font-variant-numeric: tabular-nums;
+        pointer-events: none;
+      }
+      #perf small { display: block; font: inherit; color: #bfd0c6; }
+      [hidden] {
+        display: none;
+      }
+      #move {
+        display: none;
+        position: fixed;
+        left: 20px;
+        bottom: 20px;
+        border: 1px solid #d3e5ed38;
+        background: #14222c55;
+        width: 66px;
+        height: 66px;
+        border-radius: 50%;
+        touch-action: none;
+      }
+      #move i {
+        position: absolute;
+        left: 22px;
+        top: 22px;
+        width: 20px;
+        height: 20px;
+        border-radius: 50%;
+        background: #c8dadd77;
+        pointer-events: none;
+      }
+      @media (pointer: coarse) {
+        #move {
+          display: block;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="forest" aria-label="An explorable redwood forest"></canvas>
+    <div id="perf" aria-label="Rendering performance" hidden>
+      <span id="frameStats"></span><small id="deviceStats"></small>
+    </div>
+    <div id="status" role="status">Entering the forest…</div>
+    <div id="move" aria-label="Drag to walk"><i></i></div>
+    <aside id="controls" hidden>
+      <button id="settings" aria-controls="panel" aria-expanded="false">
+        Forest settings <kbd>H</kbd>
+      </button>
+      <section id="panel" hidden>
+        <p>Drag to look around. Walk with WASD and hold Shift to move faster. On a touchscreen, use the lower-left joystick to walk.</p>
+        <label for="hour">Time of day<output id="clock" for="hour"></output></label>
+        <input
+          id="hour"
+          aria-label="Time of day"
+          type="range"
+          min="0"
+          max="23.95"
+          step=".05"
+          value="0"
+        />
+        <div class="times" aria-label="Time presets">
+          <button data-period="night">Midnight</button><button data-period="dawn">Dawn</button>
+          <button data-period="noon">Noon</button><button data-period="sunset">Sunset</button>
+        </div>
+        <label
+          >Wind<input
+            id="wind"
+            aria-label="Wind"
+            type="range"
+            min="0"
+            max="2.2"
+            step=".02"
+            value="1"
+        /></label>
+        <label
+          >Mist<input
+            id="mist"
+            aria-label="Mist"
+            type="range"
+            min=".15"
+            max="1.8"
+            step=".01"
+            value="1"
+        /></label>
+        <label
+          >Falling leaves<input
+            id="leaves"
+            aria-label="Falling leaves"
+            type="range"
+            min="0"
+            max="2"
+            step=".05"
+            value="1"
+        /></label>
+        <button id="posture" aria-pressed="false">Crouch <kbd>C</kbd></button>
+      </section>
+    </aside>
+    <script src="materials.js"></script>
+    <script src="woodland.js"></script>
+    <script src="grasses.js"></script>
+    <script src="litter.js"></script>
+    <script src="climate.js"></script>
+    <script src="shaders.js"></script>
+    <script src="forest.js"></script>
+  </body>
+</html>

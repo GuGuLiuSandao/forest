@@ -1,0 +1,15 @@
+Forest — reconstructed prompt
+
+Build a small, first-person woodland I can explore in a browser. Start at midnight beneath old-growth redwoods. I want a quiet place where I can stand still and watch the shadows of the canopy move across the ground, or crouch and see what is happening in the grass. Let the trees, the sky and the forest floor carry the scene.
+
+Generate the entire world with code. Grow the meshes and draw their textures in the browser, from bark furrows and leaf veins to the craters on the moon. Use WebGL 2. Deliver a readable, self-contained forest.html under one megabyte that works when opened directly from disk, including offline.
+
+Use the same generation rules wherever I walk. Seed each stand from world coordinates so I can retrace my steps. Give mature trees room for their trunks and roots. Let the high crowns spread and overlap, with a little variation in how thickly they carry foliage. Grow each limb out of a parent branch and taper it towards the tip. Let the shift from individual nearby leaves to distant crowns happen gradually as I move.
+
+Give the forest floor as much attention as the skyline. In a clearing I should see grass blades of different ages, some arching under seed heads. Under the trees I should find ferns with upright inner fronds and drooping outer ones, low woodland herbs, and patches of moss. Let daylight reaching the ground and moisture in the soil determine where they grow. Mix fallen needles, broken twigs and decomposed leaves beneath the living plants. When I lower the camera, I should be able to follow a blade back to its root on the slope.
+
+Carry a gust through branches, leaves and grass with different amounts of give. Model a loose fallen leaf as an individual object. It can lift from exposed soil, turn in the air, lose speed in a tussock, catch on a blade and eventually fall through. Sheltered litter can stay where it is.
+
+Set the moon at astronomical distance so nearby trunks move across it as I walk. Let light and shadow follow the canopy openings. Keep the light soft at night, with enough contrast to pick out a fern in a patch of light. Let me return to that spot at dawn, noon or sunset and see how low warm sunlight reaches across the same ground. Hold the selected hour while the wind continues.
+
+Use WASD to walk, dragging to look, Shift to walk faster and C to crouch. Include touch controls, a small settings panel for time, wind, mist and falling leaves, and a frame-rate and GPU readout in the upper left. Check the result from several stands, looking up into the crowns and down from grass height as well as from the starting view.
