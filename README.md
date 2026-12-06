@@ -1,6 +1,6 @@
 # Forest
 
-Walk between redwoods at dawn, noon, sunset or midnight. Stand in one spot and change the hour to see how the light moves across the ferns. The whole forest fits in **one 317 KB HTML file**. Your browser grows the trees, shapes the terrain and draws every texture, down to the craters on the moon.
+Walk between redwoods at dawn, noon, sunset or midnight. Stand in one spot and change the hour to see how the light moves across the ferns. The whole forest fits in **one 338 KB HTML file**. Your browser grows the trees, shapes the terrain and draws every texture, down to the craters on the moon.
 
 ![A patch of ferns catches the light between redwoods at midnight.](./docs/images/midnight.webp)
 
@@ -64,7 +64,7 @@ From the project directory, rebuild the standalone file with Node.js.
 node source/build.mjs
 ```
 
-The build embeds the scripts in the order used by the development page. It writes the same HTML to `forest.html` for offline use and `docs/index.html` for GitHub Pages. Of the **316,816 bytes** in the standalone file, **310,229 bytes** are readable JavaScript and shader source, including comments and indentation.
+The build embeds the scripts in the order used by the development page. It writes the same HTML to `forest.html` for offline use and `docs/index.html` for GitHub Pages. Of the **338,414 bytes** in the standalone file, **331,827 bytes** are readable JavaScript and shader source, including comments and indentation.
 
 ## License
 

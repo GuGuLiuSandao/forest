@@ -7,6 +7,9 @@ class ForestLitter {
     this.accumulator = 0;
     this.cellSize = 3;
     this.region = '';
+    this.targetRegion = '';
+    this.missingCells = [];
+    this.borderCells = [];
     this.activeCells = new Set();
     this.grasses = new ForestGrasses();
     this.debris = new Map();
@@ -87,10 +90,11 @@ class ForestLitter {
     this.seat(leaf);
     return leaf;
   }
+  static seedSources(stand, cx, cz) {
+    return stand.filter(o => Math.abs(o.x - cx) < 110 && Math.abs(o.z - cz) < 110);
+  }
   setSeedSources(stand, cx, cz) {
-    this.sources = stand.filter(
-      (tree) => Math.abs(tree.x - cx) < 110 && Math.abs(tree.z - cz) < 110,
-    );
+    this.sources = ForestLitter.seedSources(stand, cx, cz);
   }
   litterSources(x, z) {
     const share = [0.012, 0.01, 0.017];
@@ -105,17 +109,21 @@ class ForestLitter {
     return [share[0] / total, (share[0] + share[1]) / total];
   }
   setDebris(objects) {
-    this.debris.clear();
+    this.debris = ForestLitter.buildDebris(objects);
+  }
+  static buildDebris(objects) {
+    const debris = new Map();
     for (const o of objects) {
       if (o.type < 20) continue;
       const r = (o.type === 20 ? 3.4 : 1.4) * o.size;
       for (let j = Math.floor((o.z - r) / 2); j <= Math.floor((o.z + r) / 2); j++)
         for (let i = Math.floor((o.x - r) / 2); i <= Math.floor((o.x + r) / 2); i++) {
           const key = i + ',' + j;
-          if (!this.debris.has(key)) this.debris.set(key, []);
-          this.debris.get(key).push(o);
+          if (!debris.has(key)) debris.set(key, []);
+          debris.get(key).push(o);
         }
     }
+    return debris;
   }
   debrisHeight(x, z) {
     return Woodland.debrisHeight(
@@ -125,8 +133,13 @@ class ForestLitter {
     );
   }
   setMoss(plants, types) {
-    this.moss.clear();
-    for (const o of plants) {
+    this.moss = Woodland.finishBuild(ForestLitter.buildMoss(plants, types));
+  }
+  static *buildMoss(plants, types) {
+    const moss = new Map();
+    for (let i = 0; i < plants.length; i++) {
+      if (i && i % 256 === 0) yield;
+      const o = plants[i];
       const pads = types[o.type].pads;
       if (!pads) continue;
       const r = 0.91 * o.size,
@@ -134,10 +147,11 @@ class ForestLitter {
       for (let j = Math.floor((o.z - r) / 2); j <= Math.floor((o.z + r) / 2); j++)
         for (let i = Math.floor((o.x - r) / 2); i <= Math.floor((o.x + r) / 2); i++) {
           const key = i + ',' + j;
-          if (!this.moss.has(key)) this.moss.set(key, []);
-          this.moss.get(key).push(entry);
+          if (!moss.has(key)) moss.set(key, []);
+          moss.get(key).push(entry);
         }
     }
+    return moss;
   }
   mossHeight(x, z) {
     const plants = this.moss.get(Math.floor(x / 2) + ',' + Math.floor(z / 2));
@@ -171,25 +185,31 @@ class ForestLitter {
     return top;
   }
   setRoots(stand, types, cx, cz) {
-    this.roots.clear();
-    for (const o of stand) {
+    this.roots = Woodland.finishBuild(ForestLitter.buildRoots(stand, types, cx, cz, 55));
+  }
+  static *buildRoots(stand, types, cx, cz, radius) {
+    const roots = new Map();
+    for (let i = 0; i < stand.length; i++) {
+      if (i && i % 32 === 0) yield;
+      const o = stand[i];
       const foot = types[o.type].foot,
         r = foot.extent * o.size,
         entry = { o, foot, r };
-      if (Math.hypot(o.x - cx, o.z - cz) > 55 + r) continue;
+      if (Math.hypot(o.x - cx, o.z - cz) > radius + r) continue;
       // The seedling crown can extend beyond the sampled root flare.
       const extent = r + 0.65;
       for (let j = Math.floor((o.z - extent) / 2); j <= Math.floor((o.z + extent) / 2); j++)
         for (let i = Math.floor((o.x - extent) / 2); i <= Math.floor((o.x + extent) / 2); i++) {
           const key = i + ',' + j;
-          if (!this.roots.has(key)) this.roots.set(key, []);
-          this.roots.get(key).push(entry);
+          if (!roots.has(key)) roots.set(key, []);
+          roots.get(key).push(entry);
         }
     }
+    return roots;
   }
   // The low bole is solid. Surface roots outside this contour can support a leaf.
-  trunkAt(x, z, clearance = 0) {
-    const entries = this.roots.get(Math.floor(x / 2) + ',' + Math.floor(z / 2));
+  trunkAt(x, z, clearance = 0, roots = this.roots) {
+    const entries = roots.get(Math.floor(x / 2) + ',' + Math.floor(z / 2));
     if (entries)
       for (const { o, foot, r } of entries) {
         const dx = x - o.x,
@@ -217,9 +237,9 @@ class ForestLitter {
   supportHeight(x, z) {
     return Math.max(this.rootHeight(x, z), this.mossHeight(x, z), this.debrisHeight(x, z));
   }
-  rootHeight(x, z) {
+  rootHeight(x, z, field = this.roots) {
     let height = 0;
-    const roots = this.roots.get(Math.floor(x / 2) + ',' + Math.floor(z / 2));
+    const roots = field.get(Math.floor(x / 2) + ',' + Math.floor(z / 2));
     if (roots)
       for (const { o, foot, r } of roots) {
         const dx = x - o.x,
@@ -245,12 +265,14 @@ class ForestLitter {
     return height;
   }
   contact(l) {
+    l.restWind2 = undefined;
     l.support = this.supportHeight(l.x, l.z);
     const base = Woodland.ground(l.x, l.z) + l.support;
     l.slopeX =
       (Woodland.ground(l.x + 0.045, l.z) + this.supportHeight(l.x + 0.045, l.z) - base) / 0.045;
     l.slopeZ =
       (Woodland.ground(l.x, l.z + 0.045) + this.supportHeight(l.x, l.z + 0.045) - base) / 0.045;
+    l.groundNormalY = 1 / Math.hypot(1, l.slopeX, l.slopeZ);
     l.y = base + 0.0014;
     l.stems = this.grasses.shelter(l.x, l.y + 0.15 * l.size, l.z);
   }
@@ -292,7 +314,7 @@ class ForestLitter {
     let cell = this.cells.get(key);
     if (cell) return cell;
     const rng = Woodland.random(Math.floor(Woodland.hash(i, j, 453) * 4294967295));
-    cell = { items: new Set(), landings: new Set(), seen: 0 };
+    cell = { i, j, items: new Set(), landings: new Set(), seen: 0 };
     this.cells.set(key, cell);
     const x0 = i * this.cellSize,
       z0 = j * this.cellSize;
@@ -343,6 +365,28 @@ class ForestLitter {
     const ix = Math.floor(x / 3),
       iz = Math.floor(z / 3),
       key = ix + ',' + iz;
+    if (this.targetRegion !== key) {
+      this.targetRegion = key;
+      this.missingCells = [];
+      this.borderCells = [];
+      for (let j = iz - 7; j <= iz + 7; j++)
+        for (let i = ix - 7; i <= ix + 7; i++) {
+          if (this.cells.has(i + ',' + j)) continue;
+          const border = Math.abs(i - ix) === 7 || Math.abs(j - iz) === 7;
+          (border ? this.borderCells : this.missingCells).push([i, j]);
+        }
+    }
+    // Keep the current simulation intact until the new 13 x 13 window is ready.
+    // A one-cell apron normally supplies the entire incoming strip in advance.
+    if (this.missingCells.length || this.borderCells.length) {
+      const until = performance.now() + 1.5;
+      while (this.missingCells.length) {
+        this.cell(...this.missingCells.pop()).seen = time;
+        if (this.region && this.missingCells.length && performance.now() >= until) return;
+      }
+      if (this.borderCells.length && performance.now() < until)
+        this.cell(...this.borderCells.pop()).seen = time;
+    }
     if (this.region === key) return;
     const previous = this.active;
     this.region = key;
@@ -358,7 +402,10 @@ class ForestLitter {
     for (const l of previous) if (l.awake && !this.activeCells.has(l.cell)) this.active.push(l);
     if (this.cells.size > 540) {
       const old = [...this.cells.entries()].sort((a, b) => a[1].seen - b[1].seen);
-      for (const [k] of old.slice(0, this.cells.size - 400)) this.cells.delete(k);
+      for (const [k, cell] of old) {
+        if (this.cells.size <= 400) break;
+        if (!this.activeCells.has(cell)) this.cells.delete(k);
+      }
     }
   }
   deposit(id, l, time, historical) {
@@ -473,6 +520,7 @@ class ForestLitter {
     l.restPitch = pitch;
     l.restRoll = roll;
     l.slopeX = l.slopeZ = 0;
+    l.groundNormalY = 1;
     l.airborne = l.awake = false;
     l.pack = l.lift = 0;
     l.vx = l.vy = l.vz = l.yawSpeed = l.rollSpeed = l.tiltSpeed = 0;
@@ -656,6 +704,20 @@ class ForestLitter {
     l.yawSpeed *= 0.71;
     return true;
   }
+  // Bound the force on a stationary leaf at the strongest point of a gust.
+  // Projection onto the slope can only reduce drag; gravity along it is g*sin(tilt).
+  restingWindSquared(l) {
+    const ny = l.groundNormalY;
+    const mu = 0.45 + 0.3 * l.grip + 0.68 * l.stems;
+    const snag = 8.4 * l.stems + (0.35 + 8.5 * Math.max(0, l.grip - 0.55) * l.sail) * (1 + 12 * l.pack);
+    const lift = (0.038 + 0.62 * l.sail * l.sail) * ny;
+    const drag = 0.077 + 0.16 * l.sail + 0.2 * Math.abs(Math.sin(l.bank));
+    const gravity = 9.81 * Math.sqrt(Math.max(0, 1 - ny * ny));
+    const q = Math.min(9.81 / lift, (mu * 9.81 * ny + snag - gravity) / (drag + mu * lift));
+    // windPulse peaks at 1.25 and the crosswind is at most half of the gust.
+    const speed = 1.25 * (1.8 + 0.9 * l.sail) * (1 - 0.88 * l.stems);
+    return Math.max(0, q) * l.density / (0.6 * 1.25 * speed * speed);
+  }
   step(dt, time, wind, x, z) {
     for (const l of this.active) {
       const d2 = (l.x - x) ** 2 + (l.z - z) ** 2;
@@ -666,16 +728,20 @@ class ForestLitter {
       } else if (l.airborne) {
         this.flight(l, dt, time, localWind);
       } else {
+        if (!l.awake && l.vx === 0 && l.vz === 0) {
+          l.restWind2 ??= this.restingWindSquared(l);
+          if (time < l.readyAt || localWind * localWind < l.restWind2) continue;
+        }
         const gust = localWind * Woodland.windPulse(l.x, l.z, time);
         const u = gust * (1.8 + 0.9 * l.sail) * (1 - 0.88 * l.stems),
           cross = 0.32 + 0.18 * Math.sin(l.z * 0.18 - time * 0.72);
         const relX = u - l.vx,
           relZ = u * cross - l.vz,
-          speed = Math.hypot(relX, relZ);
-        const q = (0.6 * speed * speed) / l.density,
+          speed2 = relX * relX + relZ * relZ, speed = Math.sqrt(speed2);
+        const q = (0.6 * speed2) / l.density,
           mu = 0.45 + 0.3 * l.grip + 0.68 * l.stems;
-        const lift = (q * (0.038 + 0.62 * l.sail * l.sail)) / Math.hypot(1, l.slopeX, l.slopeZ),
-          normal = Math.max(0, 9.81 / Math.hypot(1, l.slopeX, l.slopeZ) - lift);
+        const lift = q * (0.038 + 0.62 * l.sail * l.sail) * l.groundNormalY,
+          normal = Math.max(0, 9.81 * l.groundNormalY - lift);
         const drag =
           ((0.6 * speed) / l.density) * (0.077 + 0.16 * l.sail + 0.2 * Math.abs(Math.sin(l.bank)));
         // Resolve wind and gravity into the contact plane before applying friction.
@@ -687,7 +753,7 @@ class ForestLitter {
         const fx = ax - reaction * sx,
           fy = reaction - 9.81,
           fz = az - reaction * sz;
-        const drive = Math.hypot(fx, fy, fz),
+        const drive = Math.sqrt(fx * fx + fy * fy + fz * fz),
           staticFriction = mu * normal;
         // A curled edge can snag on fibres while wind builds pressure beneath it.
         const snag =
@@ -760,8 +826,9 @@ class ForestLitter {
           }
         }
       }
-      const c = this.cell(Math.floor(l.x / 3), Math.floor(l.z / 3));
-      if (l.cell !== c) {
+      const i = Math.floor(l.x / 3), j = Math.floor(l.z / 3);
+      if (l.cell.i !== i || l.cell.j !== j) {
+        const c = this.cell(i, j);
         l.cell.items.delete(l);
         c.items.add(l);
         l.cell = c;

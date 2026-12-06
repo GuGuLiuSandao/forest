@@ -156,9 +156,22 @@
     mist = program(S.full, S.mist),
     compose = program(S.full, S.composite),
     lens = program(S.full, S.lens);
+  // A fixed material lets the driver eliminate unused deformation and shading paths.
+  // The shared program also handles infrequent materials and the tree atlas bake.
+  function specializeMaterials(base, fragment, kinds) {
+    base.variants = new Map();
+    for (const kind of kinds) {
+      const define = src => src.replace('\n', '\n#define MATERIAL_KIND ' + kind + '\n');
+      base.variants.set(kind, program(define(S.vertex), define(fragment)));
+    }
+    return [base, ...base.variants.values()];
+  }
+  const surfaces = specializeMaterials(surf, S.surface, [0, 1, 2, 5, 8, 9, 10, 11, 14, 17, 18]);
+  const shadows = specializeMaterials(shadow, S.shadow, [0, 2, 5, 8, 9, 10, 11, 14, 17, 18]);
+  const canopies = specializeMaterials(transmission, S.transmission, [0, 1, 13]);
   const samplers = [
     [
-      surf,
+      surfaces,
       {
         uMap: 0,
         uNormal: 1,
@@ -176,17 +189,20 @@
         uSkyView: 9,
       },
     ],
-    [shadow, { uMap: 0, uFloorField: 12 }],
-    [distant, { uAtlas: 0, uTreeNormals: 1, uCanopy: 5, uWideCanopy: 11 }],
-    [sky, { uLuna: 0 }],
-    [transmission, { uMap: 0, uFloorField: 12 }],
-    [mist, { uDepth: 0, uFarBaseDepth: 1, uFarDepth: 2, uShadow: 3, uCanopy: 5, uWideCanopy: 11 }],
-    [lens, { uImage: 0, uDepth: 1 }],
-    [compose, { uScene: 0, uFog: 1, uDepth: 2, uDistantScene: 3 }],
+    [shadows, { uMap: 0, uFloorField: 12 }],
+    [[distant], { uAtlas: 0, uTreeNormals: 1, uCanopy: 5, uWideCanopy: 11 }],
+    [[sky], { uLuna: 0 }],
+    [canopies, { uMap: 0, uFloorField: 12 }],
+    [[mist], { uDepth: 0, uFarBaseDepth: 1, uFarDepth: 2, uShadow: 3, uCanopy: 5, uWideCanopy: 11, uFloorField: 12 }],
+    [[lens], { uImage: 0, uDepth: 1 }],
+    [[compose], { uScene: 0, uFog: 1, uDepth: 2, uDistantScene: 3 }],
   ];
-  for (const [p, units] of samplers) {
-    gl.useProgram(p.h);
-    for (const [name, u] of Object.entries(units)) gl.uniform1i(p.u[name], u);
+  for (const [programs, units] of samplers) {
+    for (const p of programs) {
+      gl.useProgram(p.h);
+      for (const [name, unit] of Object.entries(units))
+        if (p.u[name]) gl.uniform1i(p.u[name], unit);
+    }
   }
   const i1 = (p, n, v) => {
     if (p.u[n]) gl.uniform1i(p.u[n], v);
@@ -309,29 +325,50 @@
     return result;
   }
   function batch() {
-    return { data: [], buffer: gl.createBuffer(), count: 0 };
+    return { data: new Float32Array(16 * 12), count: 0, buffer: null, buffers: [], next: 0 };
   }
   function sync(b) {
-    b.count = b.data.length / 12;
     if (!b.count) return;
+    // Rotate uploads so draws still queued on the GPU can finish reading the previous buffer.
+    const i = b.next;
+    let slot = b.buffers[i];
+    if (!slot) slot = b.buffers[i] = { handle: gl.createBuffer(), bytes: 0 };
+    b.buffer = slot.handle;
+    b.next = (i + 1) % 3;
     gl.bindBuffer(gl.ARRAY_BUFFER, b.buffer);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(b.data), gl.DYNAMIC_DRAW);
+    if (slot.bytes < b.data.byteLength) {
+      slot.bytes = b.data.byteLength;
+      gl.bufferData(gl.ARRAY_BUFFER, slot.bytes, gl.DYNAMIC_DRAW);
+    }
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, b.data, 0, b.count * 12);
+  }
+  function writeInstance(b, x, y, z, size, cs, sn, seed, shade, tilt, roll, tile, transition) {
+    const offset = b.count++ * 12;
+    if (offset === b.data.length) {
+      const data = new Float32Array(b.data.length * 2);
+      data.set(b.data);
+      b.data = data;
+    }
+    const data = b.data;
+    data[offset] = x;
+    data[offset + 1] = y;
+    data[offset + 2] = z;
+    data[offset + 3] = size;
+    data[offset + 4] = cs;
+    data[offset + 5] = sn;
+    data[offset + 6] = seed;
+    data[offset + 7] = shade;
+    data[offset + 8] = tilt;
+    data[offset + 9] = roll;
+    data[offset + 10] = tile;
+    data[offset + 11] = transition;
   }
   function instance(b, o, shade = 1, tilt = 0, roll = 0, tile = 0, transition = 0) {
-    b.data.push(
-      o.x,
-      o.y,
-      o.z,
-      o.size,
-      Math.cos(o.angle),
-      Math.sin(o.angle),
-      o.seed,
-      shade,
-      tilt,
-      roll,
-      tile,
-      transition,
-    );
+    writeInstance(b, o.x, o.y, o.z, o.size, o.cosYaw ?? Math.cos(o.angle), o.sinYaw ?? Math.sin(o.angle),
+      o.seed, shade, tilt, roll, tile, transition);
+  }
+  function treeLayer() {
+    return { near: batch(), middle: batch(), cards: batch() };
   }
   const unit = batch();
   instance(unit, { x: 0, y: 0, z: 0, size: 1, angle: 0, seed: 0.5 });
@@ -358,9 +395,8 @@
       closeLeaves: upload(t.closeLeaves),
       twigWood: upload(t.twigWood),
       close: batch(),
-      cards: batch(),
-      near: batch(),
-      middle: batch(),
+      foreground: treeLayer(),
+      background: treeLayer(),
 
       caster: batch(),
       castCards: batch(),
@@ -377,25 +413,42 @@
   }
   setLightVolume();
   // Contiguous variant ranges are the type numbers stored in the seeded plant cells.
+  const fernKind = 18;
   const plantGroups = [
-    [3, 18, W.fern],
-    [2, 9, W.sapling],
-    [4, 8, W.sedge],
-    [3, 9, W.rosette],
-    [3, 11, W.moss],
-    [2, 12, W.fallenTwig],
-    [3, 14, W.meadowGrass],
-    [1, 15, W.windthrow],
-    [3, 16, W.bankStone],
-    [3, 9, W.salal],
-    [3, 17, W.woodLily],
+    [3, fernKind, W.fern, 46, 7],
+    [2, 9, W.sapling, 46],
+    [4, 8, W.sedge, 36, 7],
+    [3, 9, W.rosette, 36, 4],
+    [3, 11, W.moss, 27, 3],
+    [2, 12, W.fallenTwig, 27],
+    [3, 14, W.meadowGrass, 144],
+    [1, 15, W.windthrow, 55],
+    [3, 16, W.bankStone, 55],
+    [3, 9, W.salal, 111, 7],
+    [3, 17, W.woodLily, 38],
   ];
-  const plantsByType = plantGroups.flatMap(([count, kind, make]) =>
+  const plantsByType = plantGroups.flatMap(([count, kind, make, reach, blendStart = 0]) =>
     Array.from({ length: count }, (_, variant) => {
       const plant = make(variant);
       const detailed = make === W.fern || make === W.salal ? make(variant, true).leaves : null;
+      // Wind rotates these stems around the plant origin. A sphere around the
+      // actual geometry bounds every pose, even when a tall frond leans over.
+      const bent = kind === 8 || kind === 9 || kind === 17 || kind === fernKind;
+      let radius = 0;
+      if (bent) {
+        for (const mesh of [plant.leaves, plant.wood, detailed]) {
+          if (!mesh) continue;
+          const v = mesh.vertices;
+          for (let i = 0; i < v.length; i += 10)
+            radius = Math.max(radius, v[i] * v[i] + v[i + 1] * v[i + 1] + v[i + 2] * v[i + 2]);
+        }
+      }
       return {
         kind,
+        reach,
+        blendStart,
+        radius: Math.sqrt(radius) + 0.01,
+        edgeCasters: bent ? batch() : null,
         shrub: make === W.salal,
         pads: plant.pads,
         tufts: plant.tufts,
@@ -490,7 +543,12 @@
   gl.generateMipmap(gl.TEXTURE_2D);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
   const wideFbo = fbo(wideMap, null);
-  function material(p, k) {
+  function material(base, k) {
+    const p = base.variants.get(k) ?? base;
+    gl.useProgram(p.h);
+    bindMaterial(p, k);
+  }
+  function bindMaterial(p, k) {
     i1(p, 'uKind', k);
     const key = [
       'bark',
@@ -514,10 +572,8 @@
       'fern',
     ][k];
     bind(0, maps[key]);
-    if (p === surf) {
-      bind(1, k === 2 || k === 11 ? maps.earthN : maps.barkN);
-      bind(2, k === 2 || k === 11 ? maps.thatch : maps.rugged);
-    }
+    if (p.u.uNormal) bind(1, k === 2 || k === 11 ? maps.earthN : maps.barkN);
+    if (p.u.uOther) bind(2, k === 2 || k === 11 ? maps.thatch : maps.rugged);
   }
   function illuminant(p) {
     v3(p, 'uLight', lighting.key);
@@ -598,11 +654,11 @@
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
       globals(surf, v, eye, v, 0, 1);
       f1(surf, 'uBakeInvWidth', 1 / tr.viewWidth);
-      material(surf, 0);
+      bindMaterial(surf, 0);
       bind(0, tr.barkMap);
       bind(1, tr.barkNormal);
       draw(tr.wood, unit);
-      material(surf, 1);
+      bindMaterial(surf, 1);
       bind(0, tr.foliageMap);
       bind(1, tr.foliageNormal);
       draw(tr.leaves, unit);
@@ -697,12 +753,13 @@
     sceneKey = '';
   }
   let stand = [],
-    plants = [],
+    drawablePlants = [],
     nearby = [],
     cellKey = '',
     sceneKey = '';
-  const rootGrid = 256,
-    rootSpan = 94,
+  // Pad the moving contact maps while keeping their original world texel sizes.
+  const rootGrid = 352,
+    rootSpan = 129.25,
     roots = targetTexture(rootGrid, rootGrid);
   const skyViewMap = targetTexture(64, 64);
   const floorGrid = 960, floorSpan = 336;
@@ -719,26 +776,25 @@
     gl.enable(gl.DITHER);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     bind(12, floorField);
-    for (const p of [surf, shadow, transmission]) {
+    for (const p of [...surfaces, ...shadows, ...canopies, mist]) {
       gl.useProgram(p.h);
       v3(p, 'uFloorArea', area);
     }
   }
-  const herbGrid = 384, herbSpan = 36;
+  const herbGrid = 704, herbSpan = 66;
   const herbTexture = targetTexture(herbGrid, herbGrid);
-  const herbField = new Uint8Array(herbGrid * herbGrid);
   let herbArea = [0, 0, herbSpan];
   let diffuseSky;
-  const rootField = new Uint8Array(rootGrid * rootGrid);
   let rootArea = [0, 0, rootSpan];
   // A moving, world-aligned contact field shades the soil immediately under each root flare.
-  function mapRoots(cx, cz) {
+  function* buildRootMap(stand, cx, cz) {
     const texel = rootSpan / rootGrid;
     cx = Math.round(cx / texel) * texel;
     cz = Math.round(cz / texel) * texel;
-    rootField.fill(0);
-    rootArea = [cx, cz, rootSpan];
-    for (const o of stand) {
+    const rootField = new Uint8Array(rootGrid * rootGrid);
+    for (let k = 0; k < stand.length; k++) {
+      if (k && k % 32 === 0) yield;
+      const o = stand[k];
       const footprint = (0.55 + trees[o.type].radius * 3.8) * o.size;
       if (
         Math.abs(o.x - cx) > rootSpan * 0.5 + footprint ||
@@ -758,28 +814,16 @@
         }
       }
     }
-    bind(4, roots);
-    gl.texImage2D(
-      gl.TEXTURE_2D,
-      0,
-      gl.R8,
-      rootGrid,
-      rootGrid,
-      0,
-      gl.RED,
-      gl.UNSIGNED_BYTE,
-      rootField,
-    );
+    return { area: [cx, cz, rootSpan], data: rootField };
   }
   const treeRange = 320;
   // Diffuse contact shadows are anchored to individual grass tufts and herb
   // crowns. A fixed world texel size keeps the footprints still while walking.
-  function mapUndergrowth(cx, cz) {
+  function* buildHerbMap(plants, grasses, cx, cz) {
     const scale = herbGrid / herbSpan, half = herbSpan / 2;
     cx = Math.round(cx * scale) / scale;
     cz = Math.round(cz * scale) / scale;
-    herbArea = [cx, cz, herbSpan];
-    herbField.fill(0);
+    const herbField = new Uint8Array(herbGrid * herbGrid);
     function imprint(x, z, radius, opacity) {
       const u = (x - cx + half) * scale - .5, v = (z - cz + half) * scale - .5;
       const r = radius * scale, inv = 1 / (r * r);
@@ -791,9 +835,11 @@
         }
       }
     }
-    for (const o of plants) {
+    for (let i = 0; i < plants.length; i++) {
+      if (i && i % 128 === 0) yield;
+      const o = plants[i];
       if (Math.abs(o.x - cx) > half + 3 || Math.abs(o.z - cz) > half + 3) continue;
-      const tufts = litter.grasses.instances.get(o);
+      const tufts = grasses.instances.get(o);
       if (tufts) {
         for (const t of tufts) {
           const radius = Math.max(.09, Math.min(.53, .53 * t.radius + .19 * t.height));
@@ -803,8 +849,7 @@
         imprint(o.x, o.z, .43 * o.size, .68);
       }
     }
-    bind(10, herbTexture);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, herbGrid, herbGrid, 0, gl.RED, gl.UNSIGNED_BYTE, herbField);
+    return { area: [cx, cz, herbSpan], data: herbField };
   }
   const treeTiles = new Map(),
     plantTiles = new Map(),
@@ -812,24 +857,34 @@
     shrubTiles = new Map(),
     meadowTiles = new Map();
   // Only the newly exposed strips are generated when the prefetch window moves.
-  function gatherTiles(cache, cx, cz, spacing, cells, reach, populate) {
-    const span = spacing * cells,
-      current = new Set(),
-      result = [];
-    for (let z = Math.floor((cz - reach) / span); z <= Math.floor((cz + reach) / span); z++)
-      for (let x = Math.floor((cx - reach) / span); x <= Math.floor((cx + reach) / span); x++) {
+  function* gatherTiles(cache, cx, cz, spacing, cells, reach, populate) {
+    const span = spacing * cells, result = [];
+    const left = Math.floor((cx - reach) / span), right = Math.floor((cx + reach) / span);
+    const top = Math.floor((cz - reach) / span), bottom = Math.floor((cz + reach) / span);
+    for (let z = top; z <= bottom; z++)
+      for (let x = left; x <= right; x++) {
         const key = x + ',' + z;
         let items = cache.get(key);
         if (!items) {
           items = [];
-          for (let j = z * cells; j < (z + 1) * cells; j++)
+          for (let j = z * cells; j < (z + 1) * cells; j++) {
             for (let i = x * cells; i < (x + 1) * cells; i++) populate(i, j, items);
+            yield;
+          }
+          for (const o of items) {
+            o.cosYaw = Math.cos(o.angle);
+            o.sinYaw = Math.sin(o.angle);
+          }
           cache.set(key, items);
         }
-        current.add(key);
         for (const o of items) result.push(o);
+        yield;
       }
-    for (const key of cache.keys()) if (!current.has(key)) cache.delete(key);
+    // Retain one extra strip of generated tiles for reversals near a corner.
+    for (const key of cache.keys()) {
+      const [x, z] = key.split(',');
+      if (x < left - 1 || x > right + 1 || z < top - 1 || z > bottom + 1) cache.delete(key);
+    }
     return result;
   }
   function meadowCell(i, j, plants) {
@@ -850,11 +905,11 @@
       });
     }
   }
-  function plantCell(i, j, plants) {
+  function plantCell(i, j, plants, exposure) {
     const x = (i + W.hash(i, j, 51)) * 2.1,
       z = (j + W.hash(i, j, 53)) * 2.1,
       n = W.hash(i, j, 54);
-    const light = diffuseSky.sample(x, z), wet = W.wetness(x, z);
+    const light = exposure.sample(x, z), wet = W.wetness(x, z);
     const cover = W.meadow(x, z);
     // Metre-scale rhizome colonies follow the damp hollows. The sky map is
     // aligned to world coordinates, so a return visit regrows the same plants.
@@ -956,61 +1011,164 @@
       });
     }
   }
-  function grow() {
-    const ix = Math.floor(camera.x / 7.4),
-      iz = Math.floor(camera.z / 7.4),
-      key = ix + ',' + iz;
-    if (key === cellKey) return;
-    cellKey = key;
-    const cx = (ix + 0.5) * 7.4,
-      cz = (iz + 0.5) * 7.4;
-    mapFloor(cx, cz);
-    stand = gatherTiles(treeTiles, cx, cz, 7.4 * 6, 1, treeRange + 8, (i, j, items) => {
-      items.push(...W.treeTile(i, j));
-    });
-    const exposure = W.skyMap(stand, cx, cz);
-    diffuseSky = exposure;
-    bind(9, skyViewMap);
-    gl.texImage2D(
-      gl.TEXTURE_2D,
-      0,
-      gl.RG8,
-      exposure.n,
-      exposure.n,
-      0,
-      gl.RG,
-      gl.UNSIGNED_BYTE,
-      exposure.data,
-    );
-    plants = gatherTiles(plantTiles, cx, cz, 2.1, 6, 56, plantCell);
-    const features = gatherTiles(featureTiles, cx, cz, 13, 3, 62, W.features);
+  const cellSize = 7.4, streamMargin = 2 * cellSize;
+  const meadowInstances = new WeakMap();
+
+  // Build CPU data privately. The renderer and collision queries keep using the
+  // current cell until all lists, spatial indices and contact fields are ready.
+  function* buildCell(ix, iz) {
+    const cx = (ix + 0.5) * cellSize, cz = (iz + 0.5) * cellSize;
+    const sampleTree = W.standSampler();
+    const treesInCell = yield* gatherTiles(treeTiles, cx, cz, cellSize, 6, treeRange + streamMargin + cellSize,
+      (i, j, items) => W.treeCell(i, j, items, sampleTree));
+    const exposure = yield* W.buildSkyMap(treesInCell, cx, cz, activeCell?.exposure);
+    const plants = yield* gatherTiles(plantTiles, cx, cz, 2.1, 6, 51 + streamMargin,
+      (i, j, items) => plantCell(i, j, items, exposure));
+    const features = yield* gatherTiles(featureTiles, cx, cz, 13, 3, 62 + streamMargin, W.features);
     plants.push(...features);
-    const meadowPatches = gatherTiles(meadowTiles, cx, cz, 2.1, 8, 150, meadowCell);
-    plants.push(...meadowPatches);
-    const shrubs = gatherTiles(shrubTiles, cx, cz, 5.7, 4, 118, W.shrubCell);
+    const meadow = yield* gatherTiles(meadowTiles, cx, cz, 2.1, 8, 148 + streamMargin, meadowCell);
+    for (let i = 0; i < meadow.length; i++) {
+      if (i && i % 256 === 0) yield;
+      const patch = meadow[i];
+      const cover = Math.sqrt(patch.cover) * (0.48 + 0.52 * exposure.sample(patch.x, patch.z));
+      let o = meadowInstances.get(patch);
+      if (!o || o.cover !== cover) {
+        o = { ...patch, cover };
+        meadowInstances.set(patch, o);
+      }
+      plants.push(o);
+    }
+    const shrubs = yield* gatherTiles(shrubTiles, cx, cz, 5.7, 4, 116 + streamMargin, W.shrubCell);
     plants.push(...shrubs);
-    litter.setSeedSources(stand, cx, cz);
-    litter.setDebris(features);
-    litter.setRoots(stand, trees, cx, cz);
-    plants = plants.filter(
-      (o) => o.type < 24 || (!litter.trunkAt(o.x, o.z, 0.14) && litter.rootHeight(o.x, o.z) < 0.24),
-    );
-    plants = plants.filter(
-      (o) =>
-        (o.type !== 3 && o.type !== 4) ||
-        (o.seed < 0.04 + 0.36 * exposure.sample(o.x, o.z) ** 2 &&
-          !litter.trunkAt(o.x, o.z, 0.4 * o.size) &&
-          litter.rootHeight(o.x, o.z) < 0.035),
-    );
-    plants = plants.map((o) =>
-      o.type >= 17 && o.type <= 19
-        ? { ...o, cover: Math.sqrt(o.cover) * (0.48 + 0.52 * exposure.sample(o.x, o.z)) }
-        : o,
-    );
-    mapRoots(cx, cz);
-    litter.setMoss(plants, plantsByType);
-    litter.grasses.rebuild(plants, plantsByType, cx, cz);
-    mapUndergrowth(cx, cz);
+    // Test shrubs against the same trunks throughout their entire visible range.
+    const roots = yield* ForestLitter.buildRoots(treesInCell, trees, cx, cz, 116 + streamMargin);
+    const drawable = [], groundPlants = [];
+    for (let i = 0; i < plants.length; i++) {
+      if (i && i % 256 === 0) yield;
+      const o = plants[i];
+      if (o.type >= 24 && (litter.trunkAt(o.x, o.z, 0.14, roots) || litter.rootHeight(o.x, o.z, roots) >= 0.24))
+        continue;
+      if ((o.type === 3 || o.type === 4) &&
+          (o.seed >= 0.04 + 0.36 * exposure.sample(o.x, o.z) ** 2 ||
+           litter.trunkAt(o.x, o.z, 0.4 * o.size, roots) || litter.rootHeight(o.x, o.z, roots) >= 0.035))
+        continue;
+      const dx = o.x - cx, dz = o.z - cz;
+      const reach = plantsByType[o.type].reach + 2 * o.seed + streamMargin;
+      if (dx * dx + dz * dz <= reach * reach) drawable.push(o);
+      if (Math.abs(dx) <= 45 && Math.abs(dz) <= 45) groundPlants.push(o);
+    }
+    // Tile traversal keeps nearby plants together. One conservative box can
+    // reject a whole run without changing draw order or dropping edge casters.
+    const blocks = [];
+    for (let start = 0; start < drawable.length; start += 48) {
+      if (start % 384 === 0) yield;
+      const end = Math.min(start + 48, drawable.length);
+      let left = Infinity, right = -Infinity, bottom = Infinity, top = -Infinity;
+      let back = Infinity, front = -Infinity;
+      for (let i = start; i < end; i++) {
+        const o = drawable[i], plant = plantsByType[o.type];
+        const r = Math.max(3.5, plant.radius) * o.size;
+        left = Math.min(left, o.x - r);
+        right = Math.max(right, o.x + r);
+        bottom = Math.min(bottom, o.y - r);
+        top = Math.max(top, o.y + r);
+        back = Math.min(back, o.z - r);
+        front = Math.max(front, o.z + r);
+      }
+      blocks.push({ start, end, x: (left + right) / 2, y: (bottom + top) / 2, z: (back + front) / 2,
+        rx: (right - left) / 2, ry: (top - bottom) / 2, rz: (front - back) / 2 });
+    }
+    const grasses = new ForestGrasses(litter.grasses.instances);
+    yield* grasses.build(groundPlants, plantsByType, cx, cz);
+    const moss = yield* ForestLitter.buildMoss(groundPlants, plantsByType);
+    const rootMap = yield* buildRootMap(treesInCell, cx, cz);
+    const herbMap = yield* buildHerbMap(groundPlants, grasses, cx, cz);
+    const sources = ForestLitter.seedSources(treesInCell, cx, cz);
+    const debris = ForestLitter.buildDebris(features);
+    return { ix, iz, cx, cz, treesInCell, drawable, blocks, exposure, roots, grasses, moss, sources, debris, rootMap, herbMap };
+  }
+
+  let activeCell, previousCell, pending;
+  let lastWalkX = camera.x, lastWalkZ = camera.z;
+  function useCell(cell) {
+    previousCell = activeCell;
+    activeCell = cell;
+    cellKey = cell.ix + ',' + cell.iz;
+    sceneKey = '';
+    stand = cell.treesInCell;
+    drawablePlants = cell.drawable;
+    diffuseSky = cell.exposure;
+    litter.roots = cell.roots;
+    litter.moss = cell.moss;
+    litter.grasses = cell.grasses;
+    litter.sources = cell.sources;
+    litter.debris = cell.debris;
+    rootArea = cell.rootMap.area;
+    herbArea = cell.herbMap.area;
+    bind(4, roots);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, rootGrid, rootGrid, 0, gl.RED, gl.UNSIGNED_BYTE, cell.rootMap.data);
+    bind(10, herbTexture);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, herbGrid, herbGrid, 0, gl.RED, gl.UNSIGNED_BYTE, cell.herbMap.data);
+    bind(9, skyViewMap);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG8, diffuseSky.n, diffuseSky.n, 0, gl.RG, gl.UNSIGNED_BYTE, diffuseSky.data);
+    mapFloor(cell.cx, cell.cz);
+  }
+  function grow() {
+    const x = camera.x, z = camera.z, ix = Math.floor(x / cellSize), iz = Math.floor(z / cellSize);
+    const dx = x - lastWalkX, dz = z - lastWalkZ, step = Math.hypot(dx, dz);
+    lastWalkX = x;
+    lastWalkZ = z;
+    const inside = activeCell && activeCell.ix === ix && activeCell.iz === iz;
+    let tx = ix, tz = iz;
+    if (inside && step) {
+      // Look ahead along the movement vector, including when strafing or backing up.
+      const toX = dx ? ((ix + (dx > 0 ? 1 : 0)) * cellSize - x) / dx * step : Infinity;
+      const toZ = dz ? ((iz + (dz > 0 ? 1 : 0)) * cellSize - z) / dz * step : Infinity;
+      if (Math.min(toX, toZ) < 4) {
+        if (toX <= toZ) tx += Math.sign(dx);
+        if (toZ <= toX) tz += Math.sign(dz);
+      }
+    }
+    if (previousCell?.ix === ix && previousCell.iz === iz) {
+      useCell(previousCell);
+      pending = null;
+      return;
+    }
+    const want = !inside || tx !== ix || tz !== iz;
+    const lag = activeCell ? Math.hypot(x - activeCell.cx, z - activeCell.cz) : 0;
+    // A discontinuous camera jump may bypass the whole preloaded overlap.
+    // At its outer edge finish a covering cell before drawing any missing strip.
+    const outOfCoverage = !activeCell || lag >= streamMargin - 0.5;
+    if (outOfCoverage && pending && (pending.ix !== ix || pending.iz !== iz)) pending = null;
+    // Finish an adjacent cell even if a diagonal walk crosses a corner on the
+    // way. Restarting on every boundary can starve the streamer during a sprint.
+    if (want && !pending) {
+      if (previousCell?.ix === tx && previousCell.iz === tz) return;
+      pending = { ix: tx, iz: tz, job: buildCell(tx, tz) };
+    }
+    if (!pending) return;
+    if (!pending.ready) {
+      const budget = lag > cellSize ? 7 : inside ? 2 : 4;
+      const until = outOfCoverage ? Infinity : performance.now() + budget;
+      do {
+        const part = pending.job.next();
+        if (part.done) {
+          pending.ready = part.value;
+          pending.job = null;
+          break;
+        }
+      } while (performance.now() < until);
+    }
+    if (pending.ready) {
+      const next = pending.ready;
+      if ((ix === next.ix && iz === next.iz) ||
+          (!inside && Math.hypot(x - next.cx, z - next.cz) < lag)) {
+        useCell(next);
+        pending = null;
+      } else if (want && (tx !== next.ix || tz !== next.iz)) {
+        pending = null;
+      }
+    }
   }
   function fade(start, end, d) {
     const t = Math.max(0, Math.min(1, (d - start) / (end - start)));
@@ -1023,45 +1181,50 @@
       for (const sign of [-1, 1]) {
         const p = [0, 4, 8, 12].map((i) => matrix[i + 3] + sign * matrix[i + axis]);
         const norm = Math.hypot(p[0], p[1], p[2]);
-        planes.push(p.map((n) => n / norm));
+        const plane = p.map((n) => n / norm);
+        planes.push([...plane, Math.abs(plane[0]), Math.abs(plane[1]), Math.abs(plane[2])]);
       }
-    return (x, y, z, rx, ry, rz) =>
-      planes.every(
-        (p) =>
-          p[0] * x +
-            p[1] * y +
-            p[2] * z +
-            p[3] +
-            Math.abs(p[0]) * rx +
-            Math.abs(p[1]) * ry +
-            Math.abs(p[2]) * rz >=
-          0,
-      );
+    return planes;
+  }
+  function intersects(planes, x, y, z, rx, ry, rz) {
+    for (const p of planes)
+      if (p[0] * x + p[1] * y + p[2] * z + p[3] + p[4] * rx + p[5] * ry + p[6] * rz < 0) return false;
+    return true;
+  }
+  // Inside a block only planes cutting its bounds can still reject a plant.
+  function clipBlock(planes, b, remaining) {
+    remaining.length = 0;
+    for (const p of planes) {
+      const d = p[0] * b.x + p[1] * b.y + p[2] * b.z + p[3];
+      const r = p[4] * b.rx + p[5] * b.ry + p[6] * b.rz;
+      if (d < -r) return false;
+      if (d < r) remaining.push(p);
+    }
+    return true;
   }
   function fillVisible(aspect, view, lightVP, wideVP) {
     const key = [camera.x, camera.z, camera.yaw, camera.pitch, camera.height, camera.fov, aspect].join('|');
     if (key === sceneKey) return;
     sceneKey = key;
-    grow();
     nearby = [];
-    const visible = frustum(view),
-      casts = frustum(lightVP),
-      outerCasts = frustum(wideVP),
+    const viewPlanes = frustum(view),
+      lightPlanes = frustum(lightVP),
+      widePlanes = frustum(wideVP),
       distantList = [];
-    distantTrees.data.length = 0;
+    distantTrees.count = 0;
     for (const tr of trees) {
-      tr.outer.data.length = 0;
-      tr.close.data.length = tr.cards.data.length = 0;
-      tr.near.data.length = tr.middle.data.length = 0;
+      tr.outer.count = 0;
+      tr.close.count = 0;
+      for (const layer of [tr.foreground, tr.background]) {
+        layer.near.count = layer.middle.count = layer.cards.count = 0;
+      }
 
-      tr.caster.data.length = tr.castCards.data.length = tr.castBlades.data.length = 0;
+      tr.caster.count = tr.castCards.count = tr.castBlades.count = 0;
     }
-    for (const plant of plantsByType)
-      plant.farGrass.data.length =
-        plant.near.data.length =
-        plant.close.data.length =
-        plant.stem.data.length =
-          0;
+    for (const plant of plantsByType) {
+      if (plant.edgeCasters) plant.edgeCasters.count = 0;
+      plant.farGrass.count = plant.near.count = plant.close.count = plant.stem.count = 0;
+    }
 
     for (const o of stand) {
       const dx = o.x - camera.x,
@@ -1076,85 +1239,97 @@
         middle = o.y + halfHeight - 0.6;
       const closeEnd = 20 + 0.2 * radius + 2 * o.seed,
         blend = fade(closeEnd - 8, closeEnd, d);
-      if (outerCasts(o.x, middle, o.z, radius, halfHeight + 2, radius)) instance(tr.outer, o);
-      if (casts(o.x, middle, o.z, radius, halfHeight + 2, radius)) {
+      if (intersects(widePlanes, o.x, middle, o.z, radius, halfHeight + 2, radius)) instance(tr.outer, o);
+      if (intersects(lightPlanes, o.x, middle, o.z, radius, halfHeight + 2, radius)) {
         instance(tr.caster, o, shade);
         if (blend > 0) instance(tr.castCards, o, shade, 0, 0, 0, 1 - blend);
         if (blend < 1) instance(tr.castBlades, o, shade, 0, 0, 0, blend);
       }
-      if (!visible(o.x, middle, o.z, radius, halfHeight + 2, radius)) continue;
+      if (!intersects(viewPlanes, o.x, middle, o.z, radius, halfHeight + 2, radius)) continue;
       const farOpacity = fade(S.meshStart - 2, S.meshStart + 14, d) * (1 - fade(238, treeRange, d));
       if (farOpacity > 0) {
         distantList.push({ o, tr, shade, distance: d, farOpacity });
       }
       // The compositor has finished blending before the nearest point of this crown is culled.
       if (d - radius >= S.meshEnd) continue;
-      const middleStart = 52 + 7 * o.seed;
+      // Only crowns wholly in front of the impostor crossfade belong in its shared background.
+      const layer = d + radius < S.meshStart ? tr.foreground : tr.background;
+      const middleStart = Math.max(31, 2.5 * radius) + 7 * o.seed;
       const mid = tr.wood.middle ? fade(middleStart, middleStart + 14, d) : 0;
-      if (mid < 1) instance(tr.near, o, shade, mid);
-      if (mid > 0) instance(tr.middle, o, shade, mid < 1 ? -mid : 0);
+      if (mid < 1) instance(layer.near, o, shade, mid);
+      if (mid > 0) instance(layer.middle, o, shade, mid < 1 ? -mid : 0);
       if (blend < 1) instance(tr.close, o, shade, 0, 0, 0, blend);
-      if (blend > 0) instance(tr.cards, o, shade, 0, 0, 0, 1 - blend);
+      if (blend > 0) instance(layer.cards, o, shade, 0, 0, 0, 1 - blend);
     }
     // These vertical planes face the eye in XZ. Panning in place must keep their order.
     distantList.sort((a, b) => b.distance - a.distance);
     for (const { o, tr, shade, farOpacity } of distantList)
       instance(distantTrees, o, shade, tr.viewWidth, tr.viewHeight, o.type, farOpacity);
     sync(distantTrees);
-    for (const o of plants) {
-      const end =
-          (o.type >= 27 ? 38 : o.type >= 24
-            ? 111
-            : o.type >= 17 && o.type <= 19
-              ? 144
-              : o.type >= 17
-                ? 55
-                : o.type >= 12
-                  ? 27
-                  : o.type >= 5
-                    ? 36
-                    : 46) +
-          2 * o.seed,
-        dist = Math.hypot(o.x - camera.x, o.z - camera.z);
-      if (
-        dist >= end ||
-        !visible(o.x, o.y + 0.65 * o.size, o.z, 3.5 * o.size, 1.5 * o.size, 3.5 * o.size)
-      )
-        continue;
-      const plant = plantsByType[o.type],
-        shade = 0.78 + 0.39 * o.seed;
-      const retract = fade(end * 0.65, end, dist);
-      if (plant.kind === 14) {
-        const far = fade(30, 46, dist);
-        if (far < 1) {
-          const blades = dist < 10 + o.seed ? plant.close : plant.near;
-          instance(blades, o, shade, 0, 0, 1 - o.cover, far);
-        }
-        if (far > 0) instance(plant.farGrass, o, shade, 0, 0, 1 - o.cover * (1 - retract), 1 - far);
+    const blockPlanes = [];
+    for (const block of activeCell.blocks) {
+      if (!clipBlock(viewPlanes, block, blockPlanes)) continue;
+      for (let i = block.start; i < block.end; i++) {
+        const o = drawablePlants[i];
+        const plant = plantsByType[o.type], end = plant.reach + 2 * o.seed;
+        const dx = o.x - camera.x, dz = o.z - camera.z, d2 = dx * dx + dz * dz;
+        if (d2 >= end * end) continue;
+        const pad = 3.5 * o.size;
+        if (plant.edgeCasters) {
+          const r = plant.radius * o.size;
+          // An offscreen frond near a screen edge can still shade visible ground.
+          if (!intersects(blockPlanes, o.x, o.y, o.z, r, r, r)) {
+            if (intersects(blockPlanes, o.x, o.y + 0.65 * o.size, o.z, pad, 1.5 * o.size, pad) && intersects(lightPlanes, o.x, o.y, o.z, r, r, r))
+              instance(plant.edgeCasters, o, 1, 0, 0, fade(end * 0.65, end, Math.sqrt(d2)));
+            continue;
+          }
+        } else if (!intersects(blockPlanes, o.x, o.y + 0.65 * o.size, o.z, pad, 1.5 * o.size, pad)) continue;
+        const dist = Math.sqrt(d2), shade = 0.78 + 0.39 * o.seed;
+        const retract = fade(end * 0.65, end, dist);
+        if (plant.kind === 14) {
+          const far = fade(30, 46, dist);
+          if (far < 1) {
+            const blades = dist < 10 + o.seed ? plant.close : plant.near;
+            instance(blades, o, shade, 0, 0, 1 - o.cover, far);
+          }
+          if (far > 0) instance(plant.farGrass, o, shade, 0, 0, 1 - o.cover * (1 - retract), 1 - far);
 
-        continue;
+          continue;
+        }
+        if (plant.blendStart) {
+          const size = Math.min(1, Math.max(0.65, o.size));
+          const start = plant.blendStart * size + o.seed;
+          const blend = fade(start, start + 7 * size, dist);
+          if (blend < 1) instance(plant.close, o, shade, blend, 0, retract);
+          if (blend > 0) instance(plant.near, o, shade, blend < 1 ? -blend : 0, 0, retract);
+          if (plant.wood) instance(plant.stem, o, shade, 0, 0, retract);
+          continue;
+        }
+        if (plant.mesh.middle) {
+          instance(dist < 9 + o.seed ? plant.close : plant.near, o, shade, 0, 0, retract);
+          if (plant.wood) instance(plant.stem, o, shade, 0, 0, retract);
+          continue;
+        }
+        const detail = plant.detail ? 1 - fade(7 + o.seed, 12 + o.seed, dist) : 0;
+        if (detail > 0) instance(plant.close, o, shade, 0, 0, retract, 1 - detail);
+        if (detail < 1) instance(plant.near, o, shade, 0, 0, retract, detail);
+        if (plant.wood || plant.detail) instance(plant.stem, o, shade, 0, 0, retract);
       }
-      if (plant.mesh.middle) {
-        instance(dist < 9 + o.seed ? plant.close : plant.near, o, shade, 0, 0, retract);
-        if (plant.wood) instance(plant.stem, o, shade, 0, 0, retract);
-        continue;
-      }
-      const detail = plant.detail ? 1 - fade(7 + o.seed, 12 + o.seed, dist) : 0;
-      if (detail > 0) instance(plant.close, o, shade, 0, 0, retract, 1 - detail);
-      if (detail < 1) instance(plant.near, o, shade, 0, 0, retract, detail);
-      if (plant.wood || plant.detail) instance(plant.stem, o, shade, 0, 0, retract);
     }
     for (const tr of trees) {
+      for (const layer of [tr.foreground, tr.background]) {
+        sync(layer.near);
+        sync(layer.middle);
+        sync(layer.cards);
+      }
       sync(tr.outer);
-      sync(tr.near);
-      sync(tr.middle);
       sync(tr.caster);
       sync(tr.castCards);
       sync(tr.castBlades);
       sync(tr.close);
-      sync(tr.cards);
     }
     for (const plant of plantsByType) {
+      if (plant.edgeCasters) sync(plant.edgeCasters);
       sync(plant.farGrass);
       sync(plant.near);
       sync(plant.close);
@@ -1227,7 +1402,7 @@
     flying.set(id, { born, ticks: 0, l });
   }
   function shed(time) {
-    for (const g of dryMeshes) g.air.data.length = 0;
+    for (const g of dryMeshes) g.air.count = 0;
     for (const o of nearby) {
       const tr = trees[o.type];
       if (!tr.anchors.length) continue;
@@ -1293,7 +1468,7 @@
     for (const g of dryMeshes) sync(g.air);
   }
   function groundCover(sx, cz, aspect) {
-    for (const g of dryMeshes) g.floor.data.length = 0;
+    for (const g of dryMeshes) g.floor.count = 0;
     const cone = Math.tan(camera.fov * 0.5) * aspect + 0.4 + Math.abs(camera.pitch) * 1.5;
     for (const l of litter.active) {
       const dx = l.x - camera.x,
@@ -1310,7 +1485,7 @@
         sn = Math.sin(l.yaw);
 
       const b = dryMeshes[l.type].floor;
-      b.data.push(
+      writeInstance(b,
         l.x,
         l.cy,
         l.z,
@@ -1519,6 +1694,118 @@
       end() { gl.endQuery(timer.TIME_ELAPSED_EXT); },
     };
   }
+  function drawCanopyMaps(eye, time, lightVP, wideVP, baseY) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, canopyFbo);
+    gl.viewport(0, 0, opticalSize, opticalSize);
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.SAMPLE_ALPHA_TO_COVERAGE);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ZERO, gl.SRC_COLOR);
+    gl.clearColor(1, 1, 1, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, wideFbo);
+    gl.viewport(0, 0, wideSize, wideSize);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    globals(transmission, wideVP, eye, lightVP, time);
+    f1(transmission, 'uBaseY', baseY);
+    i1(transmission, 'uKind', -3);
+    for (const tr of trees) draw(tr.optical, tr.outer);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, canopyFbo);
+    gl.viewport(0, 0, opticalSize, opticalSize);
+    bind(11, wideMap);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    for (const p of canopies) {
+      globals(p, lightVP, eye, lightVP, time);
+      f1(p, 'uBaseY', baseY);
+    }
+    material(transmission, 0);
+    for (const tr of trees) draw(tr.wood.shadow ?? tr.wood, tr.caster);
+    material(transmission, 1);
+    for (const tr of trees) {
+      bind(0, tr.foliageMap);
+      draw(tr.leaves.shadow ?? tr.leaves, tr.caster);
+      draw(tr.lowCards, tr.castCards);
+    }
+    material(transmission, 13);
+    for (const tr of trees) draw(tr.closeLeaves, tr.castBlades);
+    gl.disable(gl.BLEND);
+    gl.clearColor(0, 0, 0, 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    bind(5, canopyMap);
+    gl.generateMipmap(gl.TEXTURE_2D);
+  }
+  function drawShadowMap(eye, time, lightVP) {
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthMask(true);
+    gl.depthFunc(gl.LESS);
+    gl.disable(gl.SAMPLE_ALPHA_TO_COVERAGE);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFbo);
+    gl.viewport(0, 0, shadowSize, shadowSize);
+    gl.clear(gl.DEPTH_BUFFER_BIT);
+    for (const p of shadows) globals(p, lightVP, eye, lightVP, time);
+    material(shadow, 2);
+    // At grazing moon angles the PCF footprint spans several terrain depths.
+    // Bias the soil caster by its projected slope before drawing the other occluders.
+    gl.enable(gl.POLYGON_OFFSET_FILL);
+    gl.polygonOffset(3.5, 3);
+    draw(floorMesh, unit);
+    gl.disable(gl.POLYGON_OFFSET_FILL);
+    material(shadow, 0);
+    for (const tr of trees) draw(tr.wood.shadow ?? tr.wood, tr.caster);
+    for (const plant of plantsByType) {
+      if (plant.wood) {
+        material(shadow, 10);
+        draw(plant.wood, plant.stem);
+        if (plant.edgeCasters) draw(plant.wood, plant.edgeCasters);
+      }
+      material(shadow, plant.kind);
+      if (plant.edgeCasters) draw(plant.mesh.shadow ?? plant.mesh.middle ?? plant.mesh, plant.edgeCasters);
+      if (plant.blendStart) {
+        draw(plant.mesh, plant.close);
+        draw(plant.mesh.middle, plant.near);
+        continue;
+      }
+      const caster = plant.mesh.shadow ?? plant.mesh.middle ?? plant.mesh;
+      draw(caster, plant.detail ? plant.stem : plant.near);
+      if (plant.mesh.middle) draw(caster, plant.close);
+    }
+    material(shadow, 5);
+    for (const g of dryMeshes) {
+      draw(g.mesh, g.floor);
+      draw(g.mesh, g.air);
+    }
+  }
+  function drawTreeLayer(name) {
+    gl.disable(gl.SAMPLE_ALPHA_TO_COVERAGE);
+    material(surf, 0);
+    for (const tr of trees) {
+      const layer = tr[name];
+      if (!layer.near.count && !layer.middle.count) continue;
+      bind(0, tr.barkMap);
+      bind(1, tr.barkNormal);
+      draw(tr.wood, layer.near);
+      if (tr.wood.middle) draw(tr.wood.middle, layer.middle);
+    }
+    gl.enable(gl.SAMPLE_ALPHA_TO_COVERAGE);
+    material(surf, 1);
+    for (const tr of trees) {
+      const layer = tr[name];
+      if (!layer.near.count && !layer.middle.count && !layer.cards.count) continue;
+      bind(0, tr.foliageMap);
+      bind(1, tr.foliageNormal);
+      draw(tr.leaves, layer.near);
+      if (tr.leaves.middle) draw(tr.leaves.middle, layer.middle);
+      draw(tr.lowCards, layer.cards);
+    }
+  }
+  let canopySample, shadowSample;
+  function needsNewLightView(sample, eye, dir, aspect) {
+    if (!sample || sample.lighting !== lighting || sample.aspect !== aspect || (still && sample.cell !== cellKey))
+      return true;
+    const travel = Math.hypot(eye[0] - sample.eye[0], eye[1] - sample.eye[1], eye[2] - sample.eye[2]);
+    if (still) return travel > 0 || camera.yaw !== sample.yaw || camera.pitch !== sample.pitch || breeze !== sample.wind;
+    return travel > 1.2 || dot(dir, sample.dir) < 0.995 || Math.abs(breeze - sample.wind) > 0.12;
+  }
   const perf = query.get('ui') === '0' ? null : performanceDisplay();
   let last = performance.now(),
     time = timeOffset,
@@ -1555,83 +1842,96 @@
     lightView[13] = Math.round(lightView[13] / texel) * texel;
     const lightVP = product(ortho(-extent, extent, -extent, extent, 1, lightDepth), lightView);
     const wideVP = product(ortho(-180, 180, -180, 180, 1, lightDepth + 160), lightView);
+    grow();
     fillVisible(aspect, view, lightVP, wideVP);
     litter.update(still ? 0 : dt, time, breeze, camera.x, camera.z);
     shed(time);
     groundCover(sy, cy, aspect);
     const baseY = eye[1] - camera.height;
-    gl.bindFramebuffer(gl.FRAMEBUFFER, canopyFbo);
-    gl.viewport(0, 0, opticalSize, opticalSize);
-    gl.disable(gl.DEPTH_TEST);
-    gl.disable(gl.SAMPLE_ALPHA_TO_COVERAGE);
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.ZERO, gl.SRC_COLOR);
-    gl.clearColor(1, 1, 1, 1);
-    gl.clear(gl.COLOR_BUFFER_BIT);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, wideFbo);
-    gl.viewport(0, 0, wideSize, wideSize);
-    gl.clear(gl.COLOR_BUFFER_BIT);
-    globals(transmission, wideVP, eye, lightVP, time);
-    f1(transmission, 'uBaseY', baseY);
-    i1(transmission, 'uKind', -3);
-    for (const tr of trees) draw(tr.optical, tr.outer);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, canopyFbo);
-    gl.viewport(0, 0, opticalSize, opticalSize);
-    bind(11, wideMap);
-    gl.generateMipmap(gl.TEXTURE_2D);
-    globals(transmission, lightVP, eye, lightVP, time);
-    f1(transmission, 'uBaseY', baseY);
-    material(transmission, 0);
-    for (const tr of trees) draw(tr.wood.shadow ?? tr.wood, tr.caster);
-    material(transmission, 1);
-    for (const tr of trees) {
-      bind(0, tr.foliageMap);
-      draw(tr.leaves.shadow ?? tr.leaves, tr.caster);
-      draw(tr.lowCards, tr.castCards);
-    }
-    material(transmission, 13);
-    for (const tr of trees) draw(tr.closeLeaves, tr.castBlades);
-    gl.disable(gl.BLEND);
-    gl.clearColor(0, 0, 0, 0);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    bind(5, canopyMap);
-    gl.generateMipmap(gl.TEXTURE_2D);
-    gl.enable(gl.DEPTH_TEST);
-    gl.depthMask(true);
-    gl.depthFunc(gl.LESS);
-    gl.disable(gl.SAMPLE_ALPHA_TO_COVERAGE);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFbo);
-    gl.viewport(0, 0, shadowSize, shadowSize);
-    gl.clear(gl.DEPTH_BUFFER_BIT);
-    globals(shadow, lightVP, eye, lightVP, time);
-    material(shadow, 2);
-    // At grazing moon angles the PCF footprint spans several terrain depths.
-    // Bias the soil caster by its projected slope before drawing the other occluders.
-    gl.enable(gl.POLYGON_OFFSET_FILL);
-    gl.polygonOffset(3.5, 3);
-    draw(floorMesh, unit);
-    gl.disable(gl.POLYGON_OFFSET_FILL);
-    material(shadow, 0);
-    for (const tr of trees) draw(tr.wood.shadow ?? tr.wood, tr.caster);
-    for (const plant of plantsByType) {
-      if (plant.wood) {
-        material(shadow, 10);
-        draw(plant.wood, plant.stem);
+    const refreshShadow = needsNewLightView(shadowSample, eye, dir, aspect) ||
+      (!still && (time - shadowSample.time >= 0.12 || frames - shadowSample.frame >= 4));
+    const refreshCanopy = needsNewLightView(canopySample, eye, dir, aspect) ||
+      (!still && !refreshShadow && (time - canopySample.time >= 0.15 || frames - canopySample.frame >= 5));
+    if (refreshShadow || refreshCanopy) {
+      const sample = { eye, dir, aspect, frame: frames, vp: lightVP, baseY, time, lighting,
+        cell: cellKey, wind: breeze, yaw: camera.yaw, pitch: camera.pitch };
+      if (refreshCanopy) {
+        drawCanopyMaps(eye, time, lightVP, wideVP, baseY);
+        canopySample = sample;
       }
-      material(shadow, plant.kind);
-      const caster = plant.mesh.shadow ?? plant.mesh.middle ?? plant.mesh;
-      draw(caster, plant.detail ? plant.stem : plant.near);
-      if (plant.mesh.middle) draw(caster, plant.close);
+      if (refreshShadow) {
+        drawShadowMap(eye, time, lightVP);
+        shadowSample = sample;
+      }
     }
-    material(shadow, 5);
-    for (const g of dryMeshes) {
-      draw(g.mesh, g.floor);
-      draw(g.mesh, g.air);
-    }
+    // Both projections use the same light direction and extent. Only the
+    // translation changes between captures as the observer moves.
+    const shadowOffset = [12, 13, 14].map(i => (shadowSample.vp[i] - canopySample.vp[i]) * 0.5);
     gl.bindFramebuffer(gl.FRAMEBUFFER, targets.ms);
     gl.viewport(0, 0, w, h);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-    gl.disable(gl.DEPTH_TEST);
+    gl.enable(gl.DEPTH_TEST);
+    for (const p of surfaces) {
+      globals(p, view, eye, canopySample.vp, time);
+      f1(p, 'uBaseY', canopySample.baseY);
+      v3(p, 'uShadowOffset', shadowOffset);
+      v3(p, 'uRootArea', rootArea);
+      v3(p, 'uHerbArea', herbArea);
+      v3(p, 'uSkyArea', diffuseSky.area);
+    }
+    bind(6, maps.earth);
+    bind(7, maps.moss);
+    bind(8, maps.mould);
+    bind(13, maps.needleBed);
+    bind(5, canopyMap);
+    bind(3, depthMap);
+    bind(4, roots);
+    bind(10, herbTexture);
+    bind(9, skyViewMap);
+    drawTreeLayer('foreground');
+    material(surf, 0);
+    for (const tr of trees) draw(tr.twigWood, tr.close);
+    material(surf, 13);
+    for (const tr of trees) draw(tr.closeLeaves, tr.close);
+    for (const f of plantsByType) {
+      if (f.kind === 11 || f.shrub) continue;
+      if (f.wood) {
+        material(surf, 10);
+        draw(f.wood, f.stem);
+      }
+      material(surf, f.kind);
+      draw(f.mesh.middle ?? f.mesh, f.near);
+      if (f.mesh.middle || f.detail) draw(f.detail ?? f.mesh, f.close);
+    }
+    material(surf, 5);
+    for (const g of dryMeshes) draw(g.mesh, g.floor);
+    material(surf, 4);
+    for (const g of dryMeshes) draw(g.mesh, g.air);
+    material(surf, 14);
+    for (const plant of plantsByType) if (plant.envelope) draw(plant.envelope, plant.farGrass);
+    // Draw the shrub layer before the far-background copy. Trees in either
+    // representation then correctly occlude (or stand behind) the same foliage.
+    for (const f of plantsByType)
+      if (f.shrub) {
+        material(surf, 10);
+        draw(f.wood, f.stem);
+        material(surf, f.kind);
+        draw(f.mesh.middle, f.near);
+        draw(f.detail, f.close);
+      }
+    gl.disable(gl.SAMPLE_ALPHA_TO_COVERAGE);
+    material(surf, 11);
+    for (const plant of plantsByType) if (plant.kind === 11) {
+      draw(plant.mesh.middle, plant.near);
+      draw(plant.mesh, plant.close);
+    }
+    // The shared background writes depth at each covered MSAA sample. Let the
+    // ground and sky shaders run only where the foreground leaves a gap.
+    gl.depthFunc(gl.LEQUAL);
+    material(surf, 2);
+    draw(floorMesh, unit);
+    gl.depthMask(false);
+    gl.depthRange(1, 1);
     gl.useProgram(sky.h);
     v3(sky, 'uEye', eye);
     v3(sky, 'uForward', dir);
@@ -1643,39 +1943,9 @@
     f1(sky, 'uTime', time);
     bind(0, maps.moon);
     full();
-    gl.enable(gl.DEPTH_TEST);
-    globals(surf, view, eye, lightVP, time);
-    f1(surf, 'uBaseY', baseY);
-    bind(6, maps.earth);
-    bind(7, maps.moss);
-    bind(8, maps.mould);
-    bind(13, maps.needleBed);
-    bind(5, canopyMap);
-    bind(3, depthMap);
-    bind(4, roots);
-    v3(surf, 'uRootArea', rootArea);
-    bind(10, herbTexture);
-    v3(surf, 'uHerbArea', herbArea);
-    v3(surf, 'uSkyArea', diffuseSky.area);
-    bind(9, skyViewMap);
-    material(surf, 2);
-    draw(floorMesh, unit);
-    material(surf, 11);
-    for (const plant of plantsByType) if (plant.kind === 11) draw(plant.mesh, plant.near);
-    gl.enable(gl.SAMPLE_ALPHA_TO_COVERAGE);
-    material(surf, 14);
-    for (const plant of plantsByType) if (plant.envelope) draw(plant.envelope, plant.farGrass);
-    // Draw the shrub layer before the far-background copy. Trees in either
-    // representation then correctly occlude (or stand behind) the same foliage.
-    for (const f of plantsByType)
-      if (f.shrub) {
-        material(surf, 10);
-        draw(f.wood, f.stem);
-        material(surf, f.kind);
-        draw(f.mesh, f.near);
-        draw(f.detail, f.close);
-      }
-    gl.disable(gl.SAMPLE_ALPHA_TO_COVERAGE);
+    gl.depthRange(0, 1);
+    gl.depthMask(true);
+    gl.depthFunc(gl.LESS);
     // Both layers start with the same sky and terrain. A canopy opening in either
     // representation therefore reveals an actual background during the crossfade.
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, targets.ms);
@@ -1696,10 +1966,10 @@
     gl.bindFramebuffer(gl.FRAMEBUFFER, targets.farFbo);
     gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
     gl.clearBufferfv(gl.COLOR, 1, emptyColor);
-    globals(distant, view, eye, lightVP, time);
+    globals(distant, view, eye, canopySample.vp, time);
     bind(0, maps.impostor, gl.TEXTURE_2D_ARRAY);
     bind(1, maps.treeNormals, gl.TEXTURE_2D_ARRAY);
-    f1(distant, 'uBaseY', baseY);
+    f1(distant, 'uBaseY', canopySample.baseY);
     gl.enable(gl.BLEND);
     gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     gl.depthMask(false);
@@ -1726,41 +1996,7 @@
     gl.disable(gl.POLYGON_OFFSET_FILL);
     gl.depthMask(true);
     gl.disable(gl.BLEND);
-    gl.useProgram(surf.h);
-    material(surf, 0);
-    for (const tr of trees) {
-      bind(0, tr.barkMap);
-      bind(1, tr.barkNormal);
-      draw(tr.wood, tr.near);
-      if (tr.wood.middle) draw(tr.wood.middle, tr.middle);
-    }
-    gl.enable(gl.SAMPLE_ALPHA_TO_COVERAGE);
-    material(surf, 1);
-    for (const tr of trees) {
-      bind(0, tr.foliageMap);
-      bind(1, tr.foliageNormal);
-      draw(tr.leaves, tr.near);
-      if (tr.leaves.middle) draw(tr.leaves.middle, tr.middle);
-      draw(tr.lowCards, tr.cards);
-    }
-    material(surf, 0);
-    for (const tr of trees) draw(tr.twigWood, tr.close);
-    material(surf, 13);
-    for (const tr of trees) draw(tr.closeLeaves, tr.close);
-    for (const f of plantsByType) {
-      if (f.kind === 11 || f.shrub) continue;
-      if (f.wood) {
-        material(surf, 10);
-        draw(f.wood, f.stem);
-      }
-      material(surf, f.kind);
-      draw(f.mesh.middle ?? f.mesh, f.near);
-      if (f.mesh.middle || f.detail) draw(f.detail ?? f.mesh, f.close);
-    }
-    material(surf, 5);
-    for (const g of dryMeshes) draw(g.mesh, g.floor);
-    material(surf, 4);
-    for (const g of dryMeshes) draw(g.mesh, g.air);
+    drawTreeLayer('background');
     gl.disable(gl.SAMPLE_ALPHA_TO_COVERAGE);
     gl.disable(gl.DEPTH_TEST);
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, targets.ms);
@@ -1785,8 +2021,9 @@
     bind(2, targets.farDepth);
     bind(3, depthMap);
     bind(5, canopyMap);
-    f1(mist, 'uBaseY', baseY);
-    mat(mist, 'uLightVP', lightVP);
+    f1(mist, 'uBaseY', canopySample.baseY);
+    v3(mist, 'uShadowOffset', shadowOffset);
+    mat(mist, 'uLightVP', canopySample.vp);
     v3(mist, 'uEye', eye);
     v3(mist, 'uForward', dir);
     v3(mist, 'uRight', right);

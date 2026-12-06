@@ -1,22 +1,30 @@
 // Permeable tussocks. The envelope attenuates air and dissipates motion among
 // stems. Only a blade shoulder within the leaf's footprint can bear its weight.
 class ForestGrasses {
-  constructor() {
+  constructor(instances = new WeakMap()) {
     this.cells = new Map();
-    this.instances = new WeakMap();
+    this.instances = instances;
   }
   key(x, z) {
     return Math.floor(x) * 524288 + Math.floor(z);
   }
   rebuild(plants, types, cx, cz) {
     this.cells.clear();
-    for (const o of plants) {
+    Woodland.finishBuild(this.build(plants, types, cx, cz));
+  }
+  *build(plants, types, cx, cz) {
+    for (let i = 0; i < plants.length; i++) {
+      if (i && i % 128 === 0) yield;
+      const o = plants[i];
       const tufts = types[o.type].tufts;
       if (!tufts || Math.abs(o.x - cx) > 42 || Math.abs(o.z - cz) > 42) continue;
       const cover = o.cover ?? 1;
-      if (cover < 0.06) continue;
+      if (cover < 0.06) {
+        this.instances.delete(o);
+        continue;
+      }
       let entries = this.instances.get(o);
-      if (!entries) {
+      if (!entries || entries[0].cover !== cover) {
         const cs = Math.cos(o.angle),
           sn = Math.sin(o.angle),
           spread = o.cover === undefined ? 1 : 0.28 + 0.72 * Math.sqrt(cover);

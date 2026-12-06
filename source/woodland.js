@@ -1274,6 +1274,8 @@ const Woodland = (() => {
       shade = 1,
       flex = 1,
       damage,
+      coarseRows,
+      pointed = false,
     } = options;
     const d = norm(direction),
       w = norm(
@@ -1344,9 +1346,27 @@ const Woodland = (() => {
         if (mesh.hinges) mesh.hinges.push(...base, ...d, ...w);
         if (i && j) {
           const n = first + k;
-          mesh.quad(n - columns - 1, n - columns, n, n - 1);
+          if (pointed && j === 1) mesh.indices.push(first + Math.floor(columns / 2), n, n - 1);
+          else if (pointed && j === rows)
+            mesh.indices.push(n - columns - 1, n - columns, first + rows * columns + Math.floor(columns / 2));
+          else mesh.quad(n - columns - 1, n - columns, n, n - 1);
         }
       }
+    if (coarseRows) {
+      // Preserve the outline through both margins and the fold through one midrib vertex.
+      const centre = Math.floor(columns / 2);
+      const root = first + centre, tip = root + rows * columns;
+      const mid = coarseRows[Math.floor((coarseRows.length - 1) / 2)];
+      const spine = root + mid * columns;
+      let left = root, right = root;
+      for (const row of coarseRows) {
+        const a = first + row * columns, b = a + columns - 1;
+        mesh.middleIndices.push(spine, a, left, spine, right, b);
+        left = a;
+        right = b;
+      }
+      mesh.middleIndices.push(spine, tip, left, spine, right, tip);
+    }
   }
 
   function dryLeaf(id) {
@@ -1473,7 +1493,7 @@ const Woodland = (() => {
           }
         }
       }
-      gridIndices(m.middleIndices, first, 2, rows, 1, 2);
+      gridIndices(m.middleIndices, first, 2, rows, 2, 2);
     }
     return { leaves: m, wood: null, tufts: [clump] };
   }
@@ -1546,7 +1566,7 @@ const Woodland = (() => {
             const n = norm(add(face, mul(across, -i * 0.37 * (1 - t * 0.68))));
             m.put(pt, n, (i + 1) * 0.5, t, t, shade);
             // At distance, retain the silhouettes of actual stems and their bends.
-            if (b % 3 === 0 && i && j % (rows / 2) === 0) {
+            if (b % 3 === 0 && (j === rows ? i === 0 : i && j % (rows / 2) === 0)) {
               const farPoint = add(pt, mul(across, 0.74 * half * i));
               envelope.put(farPoint, n, (i + 1) * 0.5, t, t, shade);
               envelope.grassRoots.push(x, z);
@@ -1558,7 +1578,8 @@ const Woodland = (() => {
             m.quad(e - 2, e - 1, e + 2, e + 1);
             if (b % 3 === 0 && j % (rows / 2) === 0) {
               const v = farBase + 4 * j / rows;
-              envelope.quad(v - 2, v - 1, v + 1, v);
+              if (j === rows) envelope.indices.push(v - 2, v - 1, v);
+              else envelope.quad(v - 2, v - 1, v + 1, v);
             }
           }
         }
@@ -1645,9 +1666,12 @@ const Woodland = (() => {
   }
   function fern(id, detailed = false) {
     const sword = id === 1;
+    // Mix peaks and notches along each toothed edge to preserve its apparent width.
+    const coarseRows = sword ? [3, 5] : [1, 4, 9];
     const rng = random(741 + id * 553),
       leaves = new Mesh(),
       wood = new Mesh();
+    if (!detailed) leaves.middleIndices = [];
     for (let j = 0; j < 7 + id; j++) {
       const a = j * 2.39996 + rng() * 0.58,
         run = (sword ? 0.62 : 0.34) + (sword ? 0.59 : 0.52) * rng(),
@@ -1691,6 +1715,7 @@ const Woodland = (() => {
               fold: 0.32,
               lobes: detailed ? 18 : 7,
               rows: count,
+              coarseRows: detailed ? null : coarseRows,
               shade: tone, flex: aging,
             });
             if (detailed)
@@ -1712,6 +1737,7 @@ const Woodland = (() => {
               fold: 0.19,
               lobes: 15,
               rows: 12,
+              coarseRows,
               shade: tone, flex: aging,
             });
             continue;
@@ -1743,7 +1769,7 @@ const Woodland = (() => {
                   curl: -0.1,
                   twist: 0.17 * flank,
                   fold: 0.12,
-                  rows: 3,
+                  pointed: true, rows: 3,
                   shade: pinShade * (0.88 + 0.13 * f), flex: aging,
                 },
               );
@@ -1800,6 +1826,8 @@ const Woodland = (() => {
     const rng = random(26711 + id * 421),
       leaves = new Mesh(),
       wood = new Mesh();
+    if (!detailed) leaves.middleIndices = [];
+    const coarseRows = detailed ? null : [1];
     for (let stem = 0; stem < 7 + id; stem++) {
       const az = stem * 2.39996 + rng() * 0.7,
         run = 0.36 + 0.63 * rng(),
@@ -1832,6 +1860,7 @@ const Woodland = (() => {
             twist: 0.49 * (rng() - 0.5),
             fold: 0.22,
             rows: detailed ? 11 : 2,
+            coarseRows,
             shade: 0.7 + 0.23 * (j / 5) + 0.36 * rng(),
           });
         }
@@ -1874,7 +1903,7 @@ const Woodland = (() => {
       wood = new Mesh(),
       support = tuft(0, 0);
     leaves.middleIndices = [];
-    const rows = 12, half = 5, stride = 2 * half + 1;
+    const rows = 12, half = 5, stride = 2 * half + 1, coarseCols = [0, 2, 5, 7, 10];
     for (let j = 0; j < 7 + id; j++) {
       const a = j * 2.39996 + rng() * 0.59,
         run = 0.045 + 0.112 * rng(),
@@ -1914,7 +1943,14 @@ const Woodland = (() => {
             }
           }
         }
-        gridIndices(leaves.middleIndices, first, 2 * half, rows, 2, 2);
+        // Split at the midrib so the heart-shaped notch survives at distance.
+        for (let row = 0; row < rows; row += 6) {
+          const top = first + row * stride, bottom = top + 6 * stride;
+          for (let i = 1; i < coarseCols.length; i++) {
+            const a = coarseCols[i - 1], b = coarseCols[i];
+            leaves.middleIndices.push(top + a, top + b, bottom + b, top + a, bottom + b, bottom + a);
+          }
+        }
       }
     }
     return { leaves, wood, tufts: [support] };
@@ -1970,6 +2006,7 @@ const Woodland = (() => {
     const rng = random(70231 + 81 * id),
       m = new Mesh(),
       pads = [];
+    m.middleIndices = [];
     for (let c = 0; c < 4 + id; c++) {
       const a = c * 2.39 + rng() * 0.48,
         spread = c ? 0.13 + 0.19 * rng() : 0;
@@ -2015,6 +2052,8 @@ const Woodland = (() => {
             m.quad(v - sides - 2, v - sides - 1, v, v - 1);
           }
         }
+      // At ground level these millimetre shoots resolve into the moss material.
+      gridIndices(m.middleIndices, first, sides, rings, 2, 2);
       for (let k = 0; k < 48; k++) {
         const az = rng() * TAU,
           r = Math.sqrt(rng()) * 0.95,
@@ -2466,14 +2505,37 @@ const Woodland = (() => {
       });
     return transmission(depths);
   }
+  function finishBuild(job) {
+    let part = job.next();
+    while (!part.done) part = job.next();
+    return part.value;
+  }
   function skyMap(stand, cx, cz) {
+    return finishBuild(buildSkyMap(stand, cx, cz));
+  }
+  function* buildSkyMap(stand, cx, cz, previous) {
     const n = 112,
       spacing = 3,
       left = spacing * (Math.floor(cx / spacing) - n / 2),
       top = spacing * (Math.floor(cz / spacing) - n / 2);
+    const data = new Uint8Array(2 * n * n);
+    // All cells sample the same world grid and have complete crown coverage.
+    // Only the incoming strips need new optical depths.
+    const dx = previous ? (previous.area[0] + spacing / 2 - left) / spacing : n;
+    const dz = previous ? (previous.area[1] + spacing / 2 - top) / spacing : n;
+    const x0 = Math.max(0, dx), x1 = Math.min(n, dx + n);
+    const z0 = Math.max(0, dz), z1 = Math.min(n, dz + n);
+    if (x0 < x1) {
+      for (let j = z0; j < z1; j++) {
+        const from = 2 * ((j - dz) * n + x0 - dx);
+        data.set(previous.data.subarray(from, from + 2 * (x1 - x0)), 2 * (j * n + x0));
+      }
+    }
     const layers = skyRays.map(() => new Float32Array(n * n));
     const broadleaf = new Float32Array(n * n);
-    for (const o of stand) {
+    for (let i = 0; i < stand.length; i++) {
+      if (i && i % 32 === 0) yield;
+      const o = stand[i];
       if (
         o.x < left - skyReach ||
         o.x > left + n * spacing + skyReach ||
@@ -2482,16 +2544,14 @@ const Woodland = (() => {
       )
         continue;
       crownShadows(o, (k, x, z, a, b, c, s, extinction) => {
-        for (
-          let j = Math.max(0, Math.ceil((z - a - top) / spacing));
-          j <= Math.min(n - 1, Math.floor((z + a - top) / spacing));
-          j++
-        )
-          for (
-            let i = Math.max(0, Math.ceil((x - a - left) / spacing));
-            i <= Math.min(n - 1, Math.floor((x + a - left) / spacing));
-            i++
-          ) {
+        const imin = Math.max(0, Math.ceil((x - a - left) / spacing));
+        const imax = Math.min(n - 1, Math.floor((x + a - left) / spacing));
+        const jmin = Math.max(0, Math.ceil((z - a - top) / spacing));
+        const jmax = Math.min(n - 1, Math.floor((z + a - top) / spacing));
+        if (imin >= x0 && imax < x1 && jmin >= z0 && jmax < z1) return;
+        for (let j = jmin; j <= jmax; j++)
+          for (let i = imin; i <= imax; i++) {
+            if (i >= x0 && i < x1 && j >= z0 && j < z1) continue;
             const depth = opticalDepth(
               left + i * spacing - x,
               top + j * spacing - z,
@@ -2506,8 +2566,10 @@ const Woodland = (() => {
           }
       });
     }
-    const data = new Uint8Array(2 * n * n);
     for (let i = 0; i < n * n; i++) {
+      if (i && i % 512 === 0) yield;
+      const x = i % n, z = Math.floor(i / n);
+      if (x >= x0 && x < x1 && z >= z0 && z < z1) continue;
       let open = 0, crowns = 0;
       for (let k = 0; k < layers.length; k++) {
         open += skyRays[k][2] * Math.exp(-layers[k][i]);
@@ -2517,8 +2579,8 @@ const Woodland = (() => {
       data[2 * i + 1] = Math.round(255 * (.045 + broadleaf[i]) / (.40 + crowns));
     }
     function sample(x, z) {
-      const u = Math.max(0, Math.min(n - 1.001, (x - left) / spacing)),
-        v = Math.max(0, Math.min(n - 1.001, (z - top) / spacing));
+      const u = Math.max(0, Math.min(n - 1.001, x / spacing - left / spacing)),
+        v = Math.max(0, Math.min(n - 1.001, z / spacing - top / spacing));
       const i = Math.floor(u),
         j = Math.floor(v),
         f = u - i,
@@ -2656,15 +2718,16 @@ const Woodland = (() => {
   function getTree(i, j, young = false) {
     return standSampler()(i, j, young);
   }
-  function treeTile(u, v) {
-    const sample = standSampler(),
-      result = [];
+  function treeCell(i, j, items, sample) {
+    const adult = sample(i, j, false), young = sample(i, j, true);
+    if (adult) items.push(adult);
+    if (young) items.push(young);
+  }
+  function treeTile(u, v, sample = standSampler()) {
+    const result = [];
     for (let j = v * 6; j < (v + 1) * 6; j++)
       for (let i = u * 6; i < (u + 1) * 6; i++)
-        for (const young of [false, true]) {
-          const tree = sample(i, j, young);
-          if (tree) result.push(tree);
-        }
+        treeCell(i, j, result, sample);
     return result;
   }
   // Outcrops, windthrows and fern colonies have their own extent within a stand.
@@ -2720,6 +2783,8 @@ const Woodland = (() => {
     opticalTree,
     coniferForm,
     skyMap,
+    buildSkyMap,
+    finishBuild,
     exposureAt,
     maxTreeSize,
     stemLever,
@@ -2746,6 +2811,8 @@ const Woodland = (() => {
     hash,
     getTree,
     treeTile,
+    treeCell,
+    standSampler,
     treesConflict,
     windPulse,
     gust,

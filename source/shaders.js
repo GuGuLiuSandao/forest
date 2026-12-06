@@ -7,6 +7,13 @@ const ForestGLSL = (() => {
 vec3 encodeLight(vec3 l){vec3 s=sqrt(max(l,vec3(0.)));return s/(1.+s);}
 vec3 decodeLight(vec3 v){vec3 s=v/max(vec3(.001),1.-v);return s*s;}
 `;
+  const materialKind = `
+#ifdef MATERIAL_KIND
+const int uKind = MATERIAL_KIND;
+#else
+uniform int uKind;
+#endif
+`;
   const clipFar = 400,
     meshStart = 97,
     meshEnd = 145,
@@ -70,6 +77,11 @@ uniform highp sampler2D uFloorField;
 uniform vec3 uFloorArea;
 vec2 floorUV(vec2 p){return (p-uFloorArea.xy)/uFloorArea.z+.5;}
 float unpackFloor(vec2 rg){return dot(rg,vec2(256.,1.))*(16./257.)-8.;}
+float floorHeight(vec2 p){
+  vec2 uv=floorUV(p);
+  if(all(lessThan(abs(uv-.5),vec2(.498))))return unpackFloor(textureLod(uFloorField,uv,0.).rg);
+  return terrain(p);
+}
 `;
   const surveyFloor = head + math + `
 in vec2 uv;out vec4 outColor;uniform vec3 uFloorArea;
@@ -98,7 +110,7 @@ layout(location=6) in vec4 aExtra;
 uniform mat4 uVP;
 uniform vec3 uEye;
 uniform float uTime,uWind;
-uniform int uKind;
+${materialKind}
 
 out vec3 vWorld,vN;
 out float vWoodRadius;out vec3 vCollar;
@@ -128,9 +140,9 @@ void main(){
   p.xz=rot(p.xz,aPose.xy); n.xz=rot(n.xz,aPose.xy);
   p+=aInstance.xyz;
   if(uKind==2){
-    p.xz=aP.xz+uEye.xz;p.y=terrain(p.xz);
-    n=normalize(vec3(terrain(p.xz-vec2(.18,0))-terrain(p.xz+vec2(.18,0)),.36,terrain(p.xz-vec2(0,.18))-terrain(p.xz+vec2(0,.18))));
-  }else if(uKind==11||uKind==12||uKind==15||uKind==16){p.y+=terrain(p.xz)-aInstance.y;
+    p.xz=aP.xz+uEye.xz;p.y=floorHeight(p.xz);
+    n=normalize(vec3(floorHeight(p.xz-vec2(.18,0))-floorHeight(p.xz+vec2(.18,0)),.36,floorHeight(p.xz-vec2(0,.18))-floorHeight(p.xz+vec2(0,.18))));
+  }else if(uKind==11||uKind==12||uKind==15||uKind==16){p.y+=floorHeight(p.xz)-aInstance.y;
   }else if(uKind==0||uKind==1||uKind==13||uKind==-3){
     if(aSurface.x<0.)p.y+=(terrain(p.xz)-terrain(aInstance.xz))*clamp(-aSurface.x-.65,0.,1.);
     if(uKind==13){
@@ -176,10 +188,11 @@ uniform highp sampler2DShadow uShadow;
 uniform mat4 uLightVP;
 uniform float uShadowTexel;
 uniform float uShadowDepthScale;
+uniform vec3 uShadowOffset;
 vec3 lightUV(vec3 p){return (uLightVP*vec4(p,1.)).xyz*.5+.5;}
 float shadowAt(vec3 p, float bias, float spread) {
   bias*=uShadowDepthScale;
-  vec3 q=lightUV(p);vec2 edge=min(q.xy,1.-q.xy);
+  vec3 q=lightUV(p)+uShadowOffset;vec2 edge=min(q.xy,1.-q.xy);
   float blend=smoothstep(.004,.055,min(edge.x,edge.y));
   if(blend<=0. || q.z>=1. || q.z<=0.)return .72;
   float r=uShadowTexel*spread;
@@ -195,7 +208,7 @@ float shadowAt(vec3 p, float bias, float spread) {
     head +
     `
 uniform sampler2D uMap;
-uniform int uKind;
+${materialKind}
 uniform float uBaseY;
 in vec2 vUV;in vec3 vWorld;in vec4 vInfo;flat in float vTransition;out vec4 outColor;
 void main(){
@@ -221,15 +234,28 @@ float canopyAt(vec3 q,float y,float lod){
   v=mix(v,1.,smoothstep(42.,84.,h));
   return v;
 }`;
+  // Use complementary coverage for the outgoing and incoming meshes in each pass.
+  const meshFade = `
+bool skipMeshSample(float fade){
+  float rank=fract(52.9829189*fract(dot(floor(gl_FragCoord.xy),vec2(.06711056,.00583715))));
+  return fade>0.?rank<fade:rank>=-fade;
+}
+`;
   const shadow =
     head +
+    meshFade +
     `
-uniform int uKind;uniform sampler2D uMap;
-in vec2 vUV;
-void main(){if(uKind==1 && texture(uMap,vUV).a<.34)discard;}
+${materialKind}
+uniform sampler2D uMap;
+in vec2 vUV;flat in float vMeshFade;
+void main(){
+  if((uKind==8||uKind==9||uKind==11||uKind==18) && vMeshFade!=0. && skipMeshSample(vMeshFade))discard;
+  if(uKind==1 && texture(uMap,vUV).a<.34)discard;
+}
 `;
   const surface =
     head +
+    meshFade +
     radiometry +
     math +
     floorField +
@@ -241,7 +267,12 @@ uniform sampler2D uMap,uNormal,uOther,uRoots,uSoil,uVelvet,uMould,uHerbs,uNeedle
 uniform vec3 uRootArea,uHerbArea;
 uniform vec3 uEye,uLight,uDirect,uSky,uHorizon;
 uniform float uDay,uLowSun,uBakeInvWidth;
-uniform int uKind,uBake;
+${materialKind}
+#ifdef MATERIAL_KIND
+const int uBake = 0;
+#else
+uniform int uBake;
+#endif
 in vec3 vWorld,vN;in float vWoodRadius;in vec3 vCollar;in vec2 vUV;in vec4 vInfo;flat in float vTransition,vMeshFade;
 layout(location=0) out vec4 outColor; layout(location=1) out vec4 bakedNormal;
 vec3 bump(vec3 n,vec2 uv,vec3 tn,float strength){
@@ -251,10 +282,7 @@ vec3 bump(vec3 n,vec2 uv,vec3 tn,float strength){
   return normalize(n+(t*tn.x+v*tn.y)*inv*strength);
 }
 void main(){
-  if((uKind==0||uKind==1)&&vMeshFade!=0.){
-    float rank=fract(52.9829189*fract(dot(floor(gl_FragCoord.xy),vec2(.06711056,.00583715))));
-    if(vMeshFade>0.?rank<vMeshFade:rank>=-vMeshFade)discard;
-  }
+  if((uKind==0||uKind==1||uKind==8||uKind==9||uKind==11||uKind==18)&&vMeshFade!=0. && skipMeshSample(vMeshFade))discard;
   vec3 n=normalize(vN),albedo;float alpha=1.,crown=1.,specular=.0,leafTransmission=1.;
   vec2 floorPos= floorUV(vWorld.xz);
   bool surveyed=all(lessThan(abs(floorPos-.5),vec2(.498)));
@@ -482,10 +510,12 @@ void main(){
       albedo*=1.-.37*occlusion;
     }
     vec2 local=(p-uRootArea.xy)/uRootArea.z;
-    float contact=texture(uRoots,local+.5).r*(1.-smoothstep(.43,.495,max(abs(local.x),abs(local.y))));
+    vec2 fromEye=abs(p-uEye.xz);
+    float metres=max(fromEye.x,fromEye.y);
+    float contact=texture(uRoots,local+.5).r*(1.-smoothstep(40.42,46.53,metres));
     vec2 herbLocal=(p-uHerbArea.xy)/uHerbArea.z;
     float stems=texture(uHerbs,herbLocal+.5).r*
-                (1.-smoothstep(.36,.495,max(abs(herbLocal.x),abs(herbLocal.y))));
+                (1.-smoothstep(12.96,17.82,metres));
     crown=(1.-.77*contact)*(1.-.48*stems);
     albedo=mix(albedo,vec3(dot(albedo,vec3(.27,.56,.17))),.28)*(1.-.29*contact);
     vec2 matUV=uv*1.32+vec2(.17,-.15)*sin(p.yx*.47);
@@ -764,6 +794,7 @@ void main(){
     head +
     radiometry +
     math +
+    floorField +
     canopyFns +
     sceneDistance +
     `
@@ -773,7 +804,7 @@ uniform float uDay,uLowSun;
 uniform float uTime,uMist;
 uniform highp sampler2D uDepth,uFarBaseDepth,uFarDepth;
 uniform highp sampler2DShadow uShadow;
-uniform mat4 uLightVP;
+uniform mat4 uLightVP;uniform vec3 uShadowOffset;
 void main(){
  vec2 q=uv*2.-1.;vec3 ray=normalize(uForward+uRight*q.x+uUp*q.y);
  float depth=texture(uDepth,uv).r;
@@ -790,13 +821,18 @@ void main(){
  float mie=.72*.6636/pow(1.3364-1.16*mu,1.5)+.28*.96/pow(1.04+.40*mu,1.5);
  float forward=.18+.51*mie;
 
+ // Integrate on fixed distance intervals. The last interval grows continuously
+ // as the sight line lengthens, so walking never switches the whole sampling grid.
  const int N=38;
  for(int i=0;i<N;i++){
    float x=float(i)/float(N),xn=float(i+1)/float(N);
-   float t=reach*mix(x*x,xn*xn,.5),ds=reach*(xn*xn-x*x);
+   float start=80.*x*x;
+   if(start>=reach)break;
+   float ds=min(reach,80.*xn*xn)-start,t=start+.5*ds;
    vec3 p=uEye+ray*t;
-   float wet=wetness(p.xz);
-   float ht=max(0.,p.y-landHeight(p.xz,wet));
+   vec4 soil=textureLod(uFloorField,floorUV(p.xz),0.);
+   float wet=soil.b;
+   float ht=max(0.,p.y-unpackFloor(soil.rg));
    float curl=sin(.19*p.z-.074*uTime+.34*sin(p.y*.61+.14*p.x));
    float drift=.83+.24*sin(dot(p.xz,vec2(.21,.083))-.103*uTime+1.4*curl)+.13*sin(p.z*.35+uTime*.077+p.y*.38);
    drift*=1.+.25*curl*exp(-.44*ht);
@@ -814,6 +850,7 @@ void main(){
    vec3 sh=(uLightVP*vec4(p,1.)).xyz*.5+.5;
 
    float sun=canopyAt(sh,p.y,3.45);
+   sh+=uShadowOffset;
    vec2 edge=min(sh.xy,1.-sh.xy);
    float inside=smoothstep(.012,.078,min(edge.x,edge.y));
    if(inside>.0 && sh.z>.0 && sh.z<1.){
